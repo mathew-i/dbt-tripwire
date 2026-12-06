@@ -4,7 +4,7 @@ Tripwire is a Python CLI that scans a dbt project for "silent killers": SQL patt
 without errors but return wrong results. See `tripwire-implementation-plan.md` for the plan and
 `lista-cichych-zabojcow.md` for the full list of patterns.
 
-Status: Phase 3 (join cardinality for case 2).
+Status: Phase 4 (column lineage and upstream stop rules).
 
 ## Development
 
@@ -28,8 +28,21 @@ uv run tripwire scan --manifest target/manifest.json --catalog target/catalog.js
 `--dialect` defaults to the adapter type in `manifest.json`. `scan` parses and qualifies every
 model, prints how many were parsed and which ones are not analyzable (Python models, unsupported
 syntax, columns missing from the catalog), then prints a table of findings: one row per column
-involved in a pattern, with the case number, the column's role and the relation it is read from.
-Upstream tracing and test coverage come in later phases.
+involved in a pattern, with the case number, the column's role, the relation it is read from
+and its origin. Test coverage comes in a later phase.
+
+Each finding column is walked upstream, through the model's CTEs and then through upstream
+models, until its origin: `source` (a source or seed), `computed` (any expression outside the
+NULL-preserving allowlist: `COALESCE`, `CASE`, hashes, aggregates, windows, …), `outer_join`
+(read from the nullable side of an outer join, after the join), `guarded_by_filter` (the SELECT
+that reads it has `WHERE col IS NOT NULL`), `not_analyzable` (Python model, parse failure) or
+`unresolved` (relation not in the manifest). Renames, bare columns and allowlisted functions
+(`UPPER`, `LOWER`, `TRIM`, `LTRIM`, `RTRIM`, plain `CAST`, `ROUND`, `ABS`, `SUBSTR`) continue;
+`UNION` branches the walk, so a column can have several origins. A column in a join's `ON` is
+traced into the joined relation; case 5 traces the filtered right-table column into its
+relation too. Case 2 keys follow only bare columns and stop at the first model that changes
+the grain (`grain_change`: join, `UNION`, `GROUP BY`, `DISTINCT`, `QUALIFY`, `UNNEST`).
+Results per (node, column) are cached for the whole scan.
 
 Case 2 (fan-out) reports only the "one" side of a join: the side where a row of the other
 side matches at most one row, or almost always does. It is measured on the data, with no
@@ -59,6 +72,8 @@ almost_unique_max_dup_ratio: 0.01    # data profile: max duplicated keys / disti
 uniqueness_tests:                    # fallback: test name -> kwarg with the key columns
   unique: column_name
   dbt_utils.unique_combination_of_columns: combination_of_columns
+null_preserving_functions:           # upstream walk continues through these (default below)
+  [upper, lower, trim, ltrim, rtrim, cast, round, abs, substr]
 ```
 
 ## Fixture

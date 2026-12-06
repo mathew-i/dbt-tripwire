@@ -4,11 +4,15 @@ from __future__ import annotations
 
 from sqlglot import exp
 
-from tripwire.rules.base import Finding, FindingColumn, ModelContext, is_null_preserving
+from tripwire.rules.base import Finding, FindingColumn, ModelContext
 from tripwire.sqlutil import (
     conjuncts,
+    first_argument,
+    is_null_preserving,
     join_equalities,
     join_key_sides,
+    normalized_expression,
+    render,
     unparen,
     walk_in_select,
 )
@@ -141,8 +145,8 @@ def null_propagating_columns(node: exp.Expr, *, through_add_sub: bool = True) ->
         elif isinstance(current, exp.Paren):
             stack.append(current.this)
         elif is_null_preserving(current):
-            first = current.expressions[0] if isinstance(current, exp.Anonymous) else current.this
-            if isinstance(first, exp.Expr):
+            first = first_argument(current)
+            if first is not None:
                 stack.append(first)
         elif isinstance(current, descend):
             stack.extend(_operands(current))
@@ -165,28 +169,6 @@ def is_literal(node: exp.Expr) -> bool:
     if isinstance(node, exp.Cast):
         node = unparen(node.this)
     return isinstance(node, exp.Literal | exp.Boolean)
-
-
-def _unquoted(node: exp.Expr) -> exp.Expr:
-    def fix(n: exp.Expr) -> exp.Expr:
-        if isinstance(n, exp.Identifier) and n.quoted:
-            return exp.Identifier(this=n.this, quoted=False)
-        return n
-
-    return node.copy().transform(fix)
-
-
-def render(node: exp.Expr, dialect: str) -> str:
-    return _unquoted(node).sql(dialect=dialect, comments=False)
-
-
-def normalized_expression(node: exp.Expr, dialect: str) -> str:
-    """Normalized SQL of `node` (no quotes, no comments, lower case), for deduplication.
-
-    Table qualifiers are kept: after `qualify()` an unaliased table is qualified by its own
-    name, so the same expression repeated in several CTEs over one table compares equal.
-    """
-    return _unquoted(node).sql(dialect=dialect, normalize=True, comments=False).lower()
 
 
 def make_finding(

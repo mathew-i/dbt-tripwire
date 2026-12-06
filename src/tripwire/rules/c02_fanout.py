@@ -79,7 +79,7 @@ class JoinFanout:
                 ctx,
                 self.case,
                 join.args["on"],
-                ctx.finding_columns(keys, "one_side_key"),
+                ctx.finding_columns(keys, "one_side_key", mode="grain"),
                 note=note_for(result),
             )
             findings.append(

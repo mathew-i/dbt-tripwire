@@ -12,21 +12,11 @@ from sqlglot.optimizer.scope import Scope, traverse_scope
 
 from tripwire.artifacts import RelationLookup, table_key
 from tripwire.cardinality import Cardinality
+from tripwire.lineage import Lineage, Origin, TraceMode
 from tripwire.parsing import ParsedModel
+from tripwire.sqlutil import leaf_scopes, unwrap_null_preserving
 
 Semantics = Literal["duckdb", "snowflake"]
-
-# Functions that return NULL exactly when their (first) argument is NULL. A column under one of
-# these is still "the same column" for NULL purposes. Phase 4 moves this list to tripwire.yml.
-NULL_PRESERVING_FUNCTIONS: tuple[type[exp.Expr], ...] = (
-    exp.Upper,
-    exp.Lower,
-    exp.Trim,
-    exp.Round,
-    exp.Abs,
-    exp.Substring,
-)
-NULL_PRESERVING_ANONYMOUS = frozenset({"ltrim", "rtrim"})
 
 
 @dataclass(frozen=True)
@@ -38,6 +28,8 @@ class FindingColumn:
     finding model (or comes from several relations), this is the finding model itself."""
     role: str
     """The column's part in the pattern, e.g. `key_left`, `operand`, `partition`."""
+    origins: tuple[Origin, ...] = field(default=(), compare=False)
+    """Where the upstream walk stops (Phase 4); one per UNION branch. Empty without lineage."""
 
 
 @dataclass(frozen=True)
@@ -80,6 +72,8 @@ class ModelContext:
     dialect: str
     semantics: Semantics = "snowflake"
     cardinality: Cardinality | None = None
+    lineage: Lineage | None = None
+    """Upstream walk for finding columns; without it `FindingColumn.origins` stays empty."""
     stats: Counter[str] = field(default_factory=Counter)
     """Counters for the scan summary, e.g. `many_to_many` joins dropped by case 2."""
     _scopes: dict[int, Scope] = field(default_factory=dict, init=False, repr=False)
@@ -136,7 +130,7 @@ class ModelContext:
         return None
 
     def _resolve_projection(self, scope: Scope, name: str, depth: int) -> set[str] | None:
-        branches = list(_leaf_scopes(scope))
+        branches = list(leaf_scopes(scope))
         first = branches[0].expression
         if not isinstance(first, exp.Select):
             return None
@@ -158,41 +152,41 @@ class ModelContext:
             out |= found
         return out
 
-    def finding_columns(self, columns: Iterable[exp.Column], role: str) -> list[FindingColumn]:
-        return [FindingColumn(c.name, self.relation_of(c), role) for c in columns]
+    def finding_columns(
+        self,
+        columns: Iterable[exp.Column],
+        role: str,
+        *,
+        mode: TraceMode = "null",
+        outer_join_stop: bool = True,
+    ) -> list[FindingColumn]:
+        """Finding columns for `columns`, with their origins when lineage is on.
 
+        `mode="grain"` is case 2's walk; `outer_join_stop=False` traces a column read after an
+        outer join into its relation anyway (case 5).
+        """
+        return [
+            FindingColumn(
+                c.name,
+                self.relation_of(c),
+                role,
+                self._origins(c, mode=mode, outer_join_stop=outer_join_stop),
+            )
+            for c in columns
+        ]
 
-def _leaf_scopes(scope: Scope) -> Iterable[Scope]:
-    if scope.set_operation_scopes:
-        for child in scope.set_operation_scopes:
-            yield from _leaf_scopes(child)
-    else:
-        yield scope
-
-
-def is_null_preserving(node: exp.Expr) -> bool:
-    if type(node) is exp.Cast:  # TRY_CAST (a Cast subclass) can turn values into NULL
-        return True
-    if isinstance(node, NULL_PRESERVING_FUNCTIONS):
-        return True
-    return isinstance(node, exp.Anonymous) and node.name.lower() in NULL_PRESERVING_ANONYMOUS
-
-
-def unwrap_null_preserving(node: exp.Expr) -> exp.Expr:
-    """Strip parentheses and NULL-preserving functions around an expression."""
-    while True:
-        if isinstance(node, exp.Paren) or is_null_preserving(node):
-            inner = node.this if not isinstance(node, exp.Anonymous) else _first(node)
-            if not isinstance(inner, exp.Expr):
-                return node
-            node = inner
-        else:
-            return node
-
-
-def _first(node: exp.Expr) -> exp.Expr | None:
-    args = node.expressions
-    return args[0] if args else None
+    def _origins(
+        self, column: exp.Column, *, mode: TraceMode, outer_join_stop: bool
+    ) -> tuple[Origin, ...]:
+        if self.lineage is None:
+            return ()
+        return self.lineage.trace(
+            self.model,
+            column,
+            scope=self._scopes.get(id(column)),
+            mode=mode,
+            outer_join_stop=outer_join_stop,
+        )
 
 
 class Rule(Protocol):

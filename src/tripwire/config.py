@@ -1,6 +1,7 @@
 """`tripwire.yml`: settings the team tunes without a code change.
 
-Phase 3 reads only what join cardinality needs. Phase 7 adds the remaining settings.
+Phase 3 reads what join cardinality needs, Phase 4 the NULL-preserving allowlist of the
+upstream walk. Phase 7 adds the remaining settings.
 """
 
 from __future__ import annotations
@@ -21,6 +22,23 @@ DEFAULT_UNIQUENESS_TESTS: dict[str, str] = {
     "dbt_expectations.expect_compound_columns_to_be_unique": "column_list",
 }
 
+# Functions that return NULL exactly when their (first) argument is NULL. A column under one of
+# these is still "the same column" for NULL purposes, so the upstream walk continues through it.
+# Names are matched case-insensitively against every SQL name of the function (`substr` and
+# `substring` parse to one function; `ltrim` / `rtrim` parse to `trim`). `cast` is plain CAST
+# only: TRY_CAST turns bad values into NULL.
+DEFAULT_NULL_PRESERVING_FUNCTIONS: tuple[str, ...] = (
+    "upper",
+    "lower",
+    "trim",
+    "ltrim",
+    "rtrim",
+    "cast",
+    "round",
+    "abs",
+    "substr",
+)
+
 
 class ConfigError(Exception):
     """tripwire.yml cannot be read or is invalid."""
@@ -35,6 +53,12 @@ class TripwireConfig(BaseModel):
 
     uniqueness_tests: dict[str, str] = Field(default_factory=lambda: dict(DEFAULT_UNIQUENESS_TESTS))
     """Test name (`namespace.name` for package tests) -> kwarg holding the key columns."""
+
+    null_preserving_functions: list[str] = Field(
+        default_factory=lambda: list(DEFAULT_NULL_PRESERVING_FUNCTIONS)
+    )
+    """Upstream walk (Phase 4): functions it continues through. Any other expression around a
+    column stops the walk with origin `computed`."""
 
 
 def load_config(path: Path | None) -> TripwireConfig:

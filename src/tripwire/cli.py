@@ -1,6 +1,7 @@
 """Command line interface."""
 
 from collections import Counter
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Annotated
 
@@ -10,6 +11,7 @@ from tripwire import __version__
 from tripwire.artifacts import ArtifactError, load_artifacts
 from tripwire.cardinality import Cardinality
 from tripwire.config import ConfigError, load_config
+from tripwire.lineage import Lineage, Origin
 from tripwire.parsing import make_schema, parse_artifacts
 from tripwire.profile import Profiler, ProfileUnavailable, open_backend
 from tripwire.rules import Finding, detect_models
@@ -118,6 +120,9 @@ def scan(
     cardinality = Cardinality.from_artifacts(
         artifacts, result.parsed, config=settings, profiler=profiler
     )
+    lineage = Lineage.from_artifacts(
+        artifacts, result.parsed, not_analyzable=result.not_analyzable, config=settings
+    )
     stats: Counter[str] = Counter()
     try:
         findings = detect_models(
@@ -126,6 +131,7 @@ def scan(
             make_schema(artifacts.schema, artifacts.dialect),
             artifacts.dialect,
             cardinality=cardinality,
+            lineage=lineage,
             stats=stats,
         )
     finally:
@@ -137,6 +143,10 @@ def scan(
     )
     if profiler is not None:
         typer.echo(f"Profile queries: {profiler.queries}")
+    typer.echo(
+        f"Lineage: {lineage.stats['walks']} columns traced,"
+        f" {lineage.stats['node_steps']} upstream steps ({lineage.stats['cache_hits']} cached)"
+    )
     typer.echo(f"Findings: {len(findings)}")
     if findings:
         typer.echo("")
@@ -150,9 +160,14 @@ def _short(unique_id: str) -> str:
     return unique_id.rsplit(".", 1)[-1]
 
 
+def format_origins(origins: Sequence[Origin]) -> str:
+    """`kind node.column` per origin, e.g. `source orders.amount`; UNION branches joined."""
+    return ", ".join(o.describe() for o in origins) or "-"
+
+
 def format_findings(findings: list[Finding]) -> str:
     """A plain text table, one row per finding column."""
-    header = ("CASE", "MODEL", "COLUMN", "ROLE", "READ FROM", "SNIPPET", "NOTE")
+    header = ("CASE", "MODEL", "COLUMN", "ROLE", "READ FROM", "ORIGIN", "SNIPPET", "NOTE")
     rows: list[tuple[str, ...]] = []
     for finding in sorted(findings, key=lambda f: (f.case, f.model, f.snippet)):
         snippet = " ".join(finding.snippet.split())
@@ -166,6 +181,7 @@ def format_findings(findings: list[Finding]) -> str:
                     column.column,
                     column.role,
                     _short(column.relation),
+                    format_origins(column.origins),
                     snippet,
                     finding.note,
                 )

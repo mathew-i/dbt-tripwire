@@ -37,6 +37,12 @@ def test_scan_reports_parsed_and_not_analyzable(target_dir: Path) -> None:
     assert "Findings: 21" in result.stdout
     assert "CASE  MODEL" in result.stdout
     assert re.search(r"fct_order_payments\s+payment_method\s+filtered_right", result.stdout)
+    # Phase 4: origin of each finding column; a UNION ALL lists one origin per branch.
+    assert re.search(
+        r"Lineage: 32 columns traced, \d+ upstream steps \(\d+ cached\)", result.stdout
+    )
+    assert "outer_join fct_order_payments.payment_amount" in result.stdout
+    assert "guarded_by_filter stg_payments.order_id, source refunds.order_id" in result.stdout
 
 
 def test_scan_missing_manifest_exits_2(tmp_path: Path) -> None:

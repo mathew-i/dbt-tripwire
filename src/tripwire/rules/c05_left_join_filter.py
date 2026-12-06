@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from sqlglot import exp
 
-from tripwire.rules.base import Finding, ModelContext, is_null_preserving
+from tripwire.rules.base import Finding, ModelContext
 from tripwire.rules.helpers import (
     conjuncts,
     is_null_guarded,
@@ -16,6 +16,7 @@ from tripwire.rules.helpers import (
     unparen_parent,
     walk_in_select,
 )
+from tripwire.sqlutil import is_null_preserving
 
 
 def _is_anti_join_check(column: exp.Column) -> bool:
@@ -61,7 +62,7 @@ class LeftJoinRightFilter:
                     if not filtered:
                         continue
                     columns = ctx.finding_columns(keys, "join_key_left") + ctx.finding_columns(
-                        filtered, "filtered_right"
+                        filtered, "filtered_right", outer_join_stop=False
                     )
                     snippet = "WHERE " + render(predicate, ctx.dialect)
                     findings.append(

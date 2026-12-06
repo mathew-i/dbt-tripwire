@@ -42,3 +42,11 @@ def test_invalid_config(tmp_path: Path, text: str, message: str) -> None:
 def test_missing_explicit_file(tmp_path: Path) -> None:
     with pytest.raises(ConfigError, match="not found"):
         load_config(tmp_path / "nope.yml")
+
+
+def test_null_preserving_functions(tmp_path: Path) -> None:
+    assert "upper" in TripwireConfig().null_preserving_functions
+    assert "coalesce" not in TripwireConfig().null_preserving_functions
+    path = tmp_path / "tripwire.yml"
+    path.write_text("null_preserving_functions: [upper, my_udf]\n")
+    assert load_config(path).null_preserving_functions == ["upper", "my_udf"]

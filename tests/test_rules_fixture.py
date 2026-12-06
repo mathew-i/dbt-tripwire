@@ -1,4 +1,4 @@
-"""Phases 2-3: rule findings on the fixture match expected_findings.yml (case 2 profiled)."""
+"""Phases 2-4: findings on the fixture match expected_findings.yml (case 2 profiled, origins)."""
 
 import json
 from collections import Counter
@@ -11,6 +11,7 @@ import yaml
 
 from tripwire.artifacts import load_artifacts
 from tripwire.cardinality import Cardinality
+from tripwire.lineage import Lineage
 from tripwire.parsing import make_schema, parse_artifacts
 from tripwire.profile import DuckDBBackend, Profiler, duckdb_path_from_profile
 from tripwire.rules import Finding, detect_models
@@ -30,9 +31,13 @@ def expected(fixture_dir: Path) -> dict[str, Any]:
 Scan = tuple[list[Finding], Counter[str]]
 
 
-def _scan(target_dir: Path, profiler: Profiler | None) -> Scan:
+def _scan(target_dir: Path, profiler: Profiler | None, lineage: Lineage | None = None) -> Scan:
     artifacts = load_artifacts(target_dir / "manifest.json", target_dir / "catalog.json")
     result = parse_artifacts(artifacts)
+    if lineage is None:
+        lineage = Lineage.from_artifacts(
+            artifacts, result.parsed, not_analyzable=result.not_analyzable
+        )
     stats: Counter[str] = Counter()
     findings = detect_models(
         result.parsed,
@@ -41,6 +46,7 @@ def _scan(target_dir: Path, profiler: Profiler | None) -> Scan:
         artifacts.dialect,
         semantics="snowflake",
         cardinality=Cardinality.from_artifacts(artifacts, result.parsed, profiler=profiler),
+        lineage=lineage,
         stats=stats,
     )
     return findings, stats
@@ -179,3 +185,53 @@ def test_fixture_has_no_tripwire_meta(target_dir: Path) -> None:
         for node in manifest[section].values():
             meta = {**(node.get("meta") or {}), **((node.get("config") or {}).get("meta") or {})}
             assert "tripwire" not in meta, node["unique_id"]
+
+
+# ------------------------------------------------------------------------- Phase 4: origins
+
+OriginKey = tuple[str, str, str, tuple[str, ...]]
+
+
+def _origins(finding: Finding) -> dict[tuple[str, str, str], set[OriginKey]]:
+    return {
+        (c.column, c.relation, c.role): {(o.node, o.column, o.kind, o.path) for o in c.origins}
+        for c in finding.columns
+    }
+
+
+def test_origins_match_expected(expected: dict[str, Any], findings: list[Finding]) -> None:
+    by_key = {_key(f): f for f in findings}
+    for entry in expected["findings"]:
+        got = _origins(by_key[_expected_key(entry)])
+        for column in entry["columns"]:
+            want = {
+                (o["node"], o["column"], o["kind"], tuple(o["path"])) for o in column["origins"]
+            }
+            assert got[(column["column"], column["relation"], column["role"])] == want, (
+                entry["id"],
+                column["column"],
+            )
+
+
+def test_every_finding_column_has_an_origin(findings: list[Finding]) -> None:
+    for finding in findings:
+        for column in finding.columns:
+            assert column.origins, (finding.model, finding.case, column.column)
+            for origin in column.origins:
+                assert origin.path[0] == finding.model
+                assert origin.path[-1] == origin.node
+
+
+def test_second_scan_uses_the_lineage_cache(target_dir: Path) -> None:
+    artifacts = load_artifacts(target_dir / "manifest.json", target_dir / "catalog.json")
+    result = parse_artifacts(artifacts)
+    lineage = Lineage.from_artifacts(artifacts, result.parsed)
+    first, _ = _scan(target_dir, None, lineage)
+    steps = lineage.stats["node_steps"]
+    hits = lineage.stats["cache_hits"]
+    assert steps > 0
+    second, _ = _scan(target_dir, None, lineage)
+    # Every upstream (node, column) step of the second scan is answered from the memo.
+    assert lineage.stats["node_steps"] == steps
+    assert lineage.stats["cache_hits"] > hits
+    assert [_origins(f) for f in first] == [_origins(f) for f in second]
