@@ -29,6 +29,9 @@ def test_scan_reports_parsed_and_not_analyzable(target_dir: Path) -> None:
     assert "Parsed: 15" in result.stdout
     assert "Not analyzable: 1" in result.stdout
     assert "model.tripwire_fixture.py_order_counts: python model" in result.stdout
+    assert "Findings: 18" in result.stdout
+    assert "CASE  MODEL" in result.stdout
+    assert "fct_order_payments            payment_method  filtered_right" in result.stdout
 
 
 def test_scan_missing_manifest_exits_2(tmp_path: Path) -> None:
