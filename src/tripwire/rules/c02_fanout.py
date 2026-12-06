@@ -1,38 +1,95 @@
 """Case 2: duplicate keys on the "one" side of a join. Fan-out multiplies rows and sums.
 
-Stub until Phase 3 decides which side is the "one" side: every equi-join reports the key
-columns of both sides.
+Only the "one" side's key is reported (see `tripwire.cardinality`). A join where neither side
+is "one" is many-to-many: it is not reported and is counted as `many_to_many` in the summary.
+All join sides of a model are profiled in one query before the joins are decided.
 """
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 from sqlglot import exp
+from sqlglot.optimizer.scope import Scope
 
+from tripwire.cardinality import Evidence, JoinCardinality, SideCardinality
 from tripwire.rules.base import Finding, ModelContext
-from tripwire.rules.helpers import join_equalities, join_key_sides, make_finding
+from tripwire.rules.helpers import make_finding
 
-STUB_NOTE = "one side not decided yet; both sides reported"
+
+def _side_note(name: str, side: SideCardinality) -> str:
+    parts: list[str] = []
+    if side.evidence is not None:
+        parts.append(side.evidence.describe())
+        if not side.profiled:
+            parts.append("not profiled")
+    elif side.dup_ratio is not None:
+        parts.append(f"many: dup_ratio {side.dup_ratio:.2%}")
+    if side.contradicted is not None:
+        parts.append(f"{side.contradicted.describe()} contradicted by data")
+    return f"{name} " + ", ".join(parts) if parts else ""
+
+
+def note_for(result: JoinCardinality) -> str:
+    notes = [_side_note("left", result.left), _side_note("right", result.right)]
+    return "; ".join(n for n in notes if n)
 
 
 class JoinFanout:
     case = 2
 
     def detect(self, ctx: ModelContext) -> list[Finding]:
-        findings: list[Finding] = []
+        if ctx.cardinality is None:
+            return []
+        joins: list[tuple[exp.Join, Scope]] = []
         for join in ctx.tree.find_all(exp.Join):
-            left: list[exp.Column] = []
-            right: list[exp.Column] = []
-            for eq in join_equalities(join, null_safe=True):
-                sides = join_key_sides(join, eq)
-                if sides is None:
-                    continue
-                left.extend(sides[0].find_all(exp.Column))
-                right.extend(sides[1].find_all(exp.Column))
-            if not left or not right:
+            select = join.parent
+            scope = ctx.scope_of(select) if isinstance(select, exp.Select) else None
+            if scope is not None:
+                joins.append((join, scope))
+        ctx.cardinality.prefetch(joins, ctx.model.node)
+
+        findings: list[Finding] = []
+        for join, scope in joins:
+            result = ctx.cardinality.one_side(join, scope, ctx.model.node)
+            if result is None:
                 continue
-            on = join.args["on"]
-            columns = ctx.finding_columns(left, "one_side_key") + ctx.finding_columns(
-                right, "one_side_key"
+            if result.side == "none":
+                ctx.stats["many_to_many"] += 1
+                continue
+            ctx.stats["one_side"] += 1
+            keys: list[exp.Column] = []
+            evidence: list[tuple[str, Evidence, bool]] = []
+            for name, side, side_keys in (
+                ("left", result.left, result.left_keys),
+                ("right", result.right, result.right_keys),
+            ):
+                if side.evidence is not None:
+                    keys.extend(side_keys)
+                    evidence.append((name, side.evidence, side.profiled))
+            kinds = (
+                evidence[0][1].kind
+                if len(evidence) == 1
+                else " ".join(f"{name}:{ev.kind}" for name, ev, _ in evidence)
             )
-            findings.append(make_finding(ctx, self.case, on, columns, note=STUB_NOTE))
+            profiled = all(p for _, _, p in evidence)
+            if not profiled:
+                ctx.stats["not_profiled"] += 1
+            finding = make_finding(
+                ctx,
+                self.case,
+                join.args["on"],
+                ctx.finding_columns(keys, "one_side_key"),
+                note=note_for(result),
+            )
+            findings.append(
+                replace(
+                    finding,
+                    one_side=result.side,
+                    evidence=kinds,
+                    left_dup_ratio=result.left.dup_ratio,
+                    right_dup_ratio=result.right.dup_ratio,
+                    profiled=profiled,
+                )
+            )
         return findings

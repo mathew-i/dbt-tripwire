@@ -19,6 +19,8 @@ from sqlglot import exp
 from sqlglot.errors import ParseError
 from sqlglot.optimizer.normalize_identifiers import normalize_identifiers
 
+from tripwire.tests_index import TestIndex, build_test_index
+
 RESOURCE_TYPES = ("model", "source", "seed", "snapshot")
 
 # When several nodes share one relation (a seed read through source(), for example),
@@ -59,6 +61,7 @@ class Artifacts:
     dialect: str
     adapter_type: str | None
     dbt_schema_version: str | None
+    tests: TestIndex = field(default_factory=TestIndex)
 
     def sql_nodes(self) -> list[Node]:
         """Models and snapshots, sorted by unique_id."""
@@ -197,4 +200,5 @@ def load_artifacts(
         dialect=dialect,
         adapter_type=adapter_type,
         dbt_schema_version=metadata.get("dbt_schema_version"),
+        tests=build_test_index(manifest, dialect),
     )

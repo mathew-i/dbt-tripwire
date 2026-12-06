@@ -20,7 +20,10 @@
 #   applies only to references evaluated after the join (SELECT, WHERE, windows).
 # - Case 5 traces the filtered column into the right relation (Phase 6 needs not_null there),
 #   not stopping at the outer join.
-# - Case 2 reports only the "one" side key; `evidence` is the Phase 3 source that decides it.
+# - Case 2 reports only the "one" side key; `evidence` is the Phase 3 source that decides it
+#   (`profile` on the data that `make fixture` builds). `dup_ratio` is the measured share of
+#   duplicated keys per side (duplicated keys / distinct non-NULL keys); the side is "one" at
+#   <= 1%. No `meta.tripwire` setting is used anywhere in the fixture.
 # - Case 44 `semantics`: CONCAT skips NULL on DuckDB and returns NULL on Snowflake. Findings
 #   with `semantics: [snowflake]` are reported only under Snowflake semantics, which is the
 #   default until Phase 8 adds the `semantics` setting.
@@ -115,13 +118,66 @@ findings:
               - model.tripwire_fixture.stg_refunds
               - source.tripwire_fixture.shop.refunds
 
+  - id: U18
+    case: 1
+    model: model.tripwire_fixture.fct_shipment_events
+    snippet: "e.shipment_id = s.shipment_id"
+    columns:
+      - column: shipment_id
+        relation: source.tripwire_fixture.shop.shipment_events
+        role: key_left
+        origins:
+          - node: source.tripwire_fixture.shop.shipment_events
+            column: shipment_id
+            kind: source
+            path:
+              - model.tripwire_fixture.fct_shipment_events
+              - source.tripwire_fixture.shop.shipment_events
+      - column: shipment_id
+        relation: source.tripwire_fixture.shop.shipments
+        role: key_right
+        origins:
+          - node: source.tripwire_fixture.shop.shipments
+            column: shipment_id
+            kind: source
+            path:
+              - model.tripwire_fixture.fct_shipment_events
+              - source.tripwire_fixture.shop.shipments
+
+  - id: U19
+    case: 1
+    model: model.tripwire_fixture.fct_shipment_labels
+    snippet: "s.tracking_number = l.tracking_number"
+    columns:
+      - column: tracking_number
+        relation: source.tripwire_fixture.shop.shipments
+        role: key_left
+        origins:
+          - node: source.tripwire_fixture.shop.shipments
+            column: tracking_number
+            kind: source
+            path:
+              - model.tripwire_fixture.fct_shipment_labels
+              - source.tripwire_fixture.shop.shipments
+      - column: tracking_number
+        relation: source.tripwire_fixture.shop.shipment_labels
+        role: key_right
+        origins:
+          - node: source.tripwire_fixture.shop.shipment_labels
+            column: tracking_number
+            kind: source
+            path:
+              - model.tripwire_fixture.fct_shipment_labels
+              - source.tripwire_fixture.shop.shipment_labels
+
   # ---------------------------------------------- case 2: duplicate keys on the "one" side
   - id: U04
     case: 2
     model: model.tripwire_fixture.fct_orders
     snippet: "o.customer_id = c.customer_id"
     one_side: right
-    evidence: tested  # unique on stg_customers.customer_id
+    evidence: profile  # stg_customers.customer_id via the `customers` CTE; also tested
+    dup_ratio: {left: 0.5, right: 0.0}
     columns:
       - column: customer_id
         relation: model.tripwire_fixture.stg_customers
@@ -140,7 +196,8 @@ findings:
     model: model.tripwire_fixture.fct_order_payments
     snippet: "o.order_id = p.order_id"
     one_side: left  # 1:N orders -> payments; only the orders side is reported
-    evidence: tested  # unique on stg_orders.order_id
+    evidence: profile  # stg_orders.order_id; also tested
+    dup_ratio: {left: 0.0, right: 0.25}
     columns:
       - column: order_id
         relation: model.tripwire_fixture.stg_orders
@@ -159,7 +216,8 @@ findings:
     model: model.tripwire_fixture.fct_orders_without_refunds
     snippet: "o.order_id = r.order_id"
     one_side: left
-    evidence: tested  # unique on stg_orders.order_id
+    evidence: profile  # stg_orders.order_id; also tested
+    dup_ratio: {left: 0.0, right: 0.5}
     columns:
       - column: order_id
         relation: model.tripwire_fixture.stg_orders
@@ -172,6 +230,47 @@ findings:
               - model.tripwire_fixture.fct_orders_without_refunds
               - model.tripwire_fixture.stg_orders
               - source.tripwire_fixture.shop.orders
+
+  - id: U20
+    case: 2
+    model: model.tripwire_fixture.fct_shipment_events
+    snippet: "e.shipment_id = s.shipment_id"
+    one_side: right  # no uniqueness test; 1 of 200 shipment_id keys repeats (0.5% <= 1%)
+    evidence: profile
+    dup_ratio: {left: 0.5, right: 0.005}
+    columns:
+      - column: shipment_id
+        relation: source.tripwire_fixture.shop.shipments
+        role: one_side_key
+        origins:
+          - node: source.tripwire_fixture.shop.shipments
+            column: shipment_id
+            kind: source
+            path:
+              - model.tripwire_fixture.fct_shipment_events
+              - source.tripwire_fixture.shop.shipments
+
+  - id: U21
+    case: 2
+    model: model.tripwire_fixture.fct_shipment_labels
+    snippet: "s.tracking_number = l.tracking_number"
+    # shipments has a (warn) unique test on tracking_number, but 3 of 198 keys repeat
+    # (1.52% > 1%): the profile wins, shipments is "many" and the note names the contradiction.
+    one_side: right
+    evidence: profile
+    dup_ratio: {left: 0.01515, right: 0.0}
+    note_contains: "fallback_tested: unique on shipments(tracking_number) contradicted by data"
+    columns:
+      - column: tracking_number
+        relation: source.tripwire_fixture.shop.shipment_labels
+        role: one_side_key
+        origins:
+          - node: source.tripwire_fixture.shop.shipment_labels
+            column: tracking_number
+            kind: source
+            path:
+              - model.tripwire_fixture.fct_shipment_labels
+              - source.tripwire_fixture.shop.shipment_labels
 
   # ------------------------------------ case 5: LEFT JOIN with a right-table filter in WHERE
   - id: U07

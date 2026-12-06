@@ -1,6 +1,8 @@
-"""Phase 2: rule findings on the fixture match expected_findings.yml."""
+"""Phases 2-3: rule findings on the fixture match expected_findings.yml (case 2 profiled)."""
 
+import json
 from collections import Counter
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -8,11 +10,12 @@ import pytest
 import yaml
 
 from tripwire.artifacts import load_artifacts
+from tripwire.cardinality import Cardinality
 from tripwire.parsing import make_schema, parse_artifacts
+from tripwire.profile import DuckDBBackend, Profiler, duckdb_path_from_profile
 from tripwire.rules import Finding, detect_models
 
-# Case 2 is a stub until Phase 3 decides the "one" side; it is checked separately.
-EXACT_CASES = {1, 5, 13, 17, 21, 22, 44, 58}
+EXACT_CASES = {1, 2, 5, 13, 17, 21, 22, 44, 58}
 
 Key = tuple[str, int, frozenset[tuple[str, str, str]]]
 
@@ -24,17 +27,38 @@ def expected(fixture_dir: Path) -> dict[str, Any]:
     return data
 
 
-@pytest.fixture(scope="module")
-def findings(target_dir: Path) -> list[Finding]:
+Scan = tuple[list[Finding], Counter[str]]
+
+
+def _scan(target_dir: Path, profiler: Profiler | None) -> Scan:
     artifacts = load_artifacts(target_dir / "manifest.json", target_dir / "catalog.json")
     result = parse_artifacts(artifacts)
-    return detect_models(
+    stats: Counter[str] = Counter()
+    findings = detect_models(
         result.parsed,
         artifacts.relations,
         make_schema(artifacts.schema, artifacts.dialect),
         artifacts.dialect,
         semantics="snowflake",
+        cardinality=Cardinality.from_artifacts(artifacts, result.parsed, profiler=profiler),
+        stats=stats,
     )
+    return findings, stats
+
+
+@pytest.fixture(scope="module")
+def scan(target_dir: Path, fixture_dir: Path) -> Iterator[Scan]:
+    """The scan as `tripwire scan` runs it: profiled on the DuckDB file of the dbt target."""
+    profiler = Profiler(DuckDBBackend(duckdb_path_from_profile(fixture_dir)), "duckdb")
+    try:
+        yield _scan(target_dir, profiler)
+    finally:
+        profiler.close()
+
+
+@pytest.fixture(scope="module")
+def findings(scan: Scan) -> list[Finding]:
+    return scan[0]
 
 
 def _key(finding: Finding) -> Key:
@@ -72,17 +96,86 @@ def test_concat_carries_dialect_note(expected: dict[str, Any], findings: list[Fi
     assert sorted(notes.values()) == sorted(f.note for f in findings if f.case == 44)
 
 
-def test_case_2_stub_reports_both_sides_of_each_expected_join(
+def test_case_2_side_and_evidence_match_expected(
     expected: dict[str, Any], findings: list[Finding]
 ) -> None:
-    stub = [f for f in findings if f.case == 2]
-    for entry in (e for e in expected["findings"] if e["case"] == 2):
-        (want,) = entry["columns"]
-        matches = [
-            f
-            for f in stub
-            if f.model == entry["model"]
-            and (want["column"], want["relation"]) in {(c.column, c.relation) for c in f.columns}
-        ]
-        assert len(matches) == 1, entry["id"]
-        assert len(matches[0].columns) == 2, entry["id"]
+    want = {
+        _expected_key(e): (e["one_side"], e["evidence"])
+        for e in expected["findings"]
+        if e["case"] == 2
+    }
+    got = {_key(f): (f.one_side, f.evidence) for f in findings if f.case == 2}
+    assert got == want
+
+
+def test_case_2_one_to_many_reports_only_the_orders_side(findings: list[Finding]) -> None:
+    (finding,) = [
+        f
+        for f in findings
+        if f.case == 2 and f.model == "model.tripwire_fixture.fct_order_payments"
+    ]
+    assert [(c.column, c.relation) for c in finding.columns] == [
+        ("order_id", "model.tripwire_fixture.stg_orders")
+    ]
+
+
+def test_case_2_many_to_many_is_dropped_and_counted(findings: list[Finding], scan: Scan) -> None:
+    pairs = "model.tripwire_fixture.fct_payment_refund_pairs"
+    assert not [f for f in findings if f.case == 2 and f.model == pairs]
+    assert scan[1]["many_to_many"] == 1
+    assert scan[1]["one_side"] == 5
+    assert scan[1]["not_profiled"] == 0
+
+
+def _case_2(findings: list[Finding], model: str) -> Finding:
+    (finding,) = [
+        f for f in findings if f.case == 2 and f.model == f"model.tripwire_fixture.{model}"
+    ]
+    return finding
+
+
+def test_case_2_dup_ratio_and_note_match_expected(
+    expected: dict[str, Any], findings: list[Finding]
+) -> None:
+    by_key = {_key(f): f for f in findings if f.case == 2}
+    for entry in expected["findings"]:
+        if entry["case"] != 2:
+            continue
+        finding = by_key[_expected_key(entry)]
+        want = entry["dup_ratio"]
+        assert finding.left_dup_ratio == pytest.approx(want["left"], abs=1e-4), entry["id"]
+        assert finding.right_dup_ratio == pytest.approx(want["right"], abs=1e-4), entry["id"]
+        assert finding.profiled, entry["id"]
+        if "note_contains" in entry:
+            assert entry["note_contains"] in finding.note, entry["id"]
+
+
+def test_case_2_under_one_percent_is_one_above_is_many(findings: list[Finding]) -> None:
+    # shipments.shipment_id: 0.5% duplicated keys and no test -> "one".
+    events = _case_2(findings, "fct_shipment_events")
+    assert events.one_side == "right"
+    assert events.right_dup_ratio == pytest.approx(1 / 200)
+    # shipments.tracking_number: 1.52% duplicated keys, a unique test -> "many" anyway.
+    labels = _case_2(findings, "fct_shipment_labels")
+    assert labels.one_side == "right"
+    assert labels.left_dup_ratio == pytest.approx(3 / 198)
+    assert [c.relation for c in labels.columns] == ["source.tripwire_fixture.shop.shipment_labels"]
+
+
+def test_case_2_without_profile_uses_the_fallback(target_dir: Path) -> None:
+    findings, stats = _scan(target_dir, None)
+    # No test and no SQL shape on shipments.shipment_id: no "one" side without data.
+    assert not [f for f in findings if f.case == 2 and f.model.endswith("fct_shipment_events")]
+    # The (contradicted) unique test now decides, marked as not profiled.
+    labels = _case_2(findings, "fct_shipment_labels")
+    assert (labels.one_side, labels.evidence, labels.profiled) == ("left", "fallback_tested", False)
+    assert "not profiled" in labels.note
+    assert stats["not_profiled"] == stats["one_side"] == 4
+
+
+def test_fixture_has_no_tripwire_meta(target_dir: Path) -> None:
+    manifest = json.loads((target_dir / "manifest.json").read_text())
+    for section in ("nodes", "sources"):
+        for node in manifest[section].values():
+            meta = {**(node.get("meta") or {}), **((node.get("config") or {}).get("meta") or {})}
+            assert "tripwire" not in meta, node["unique_id"]

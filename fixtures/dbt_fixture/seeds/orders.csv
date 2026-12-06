@@ -5,3 +5,4 @@ order_id,customer_id,order_date,status,amount,discount,shipping_fee,coupon_code
 104,,2024-04-06,paid,60.00,5.00,0.00,
 105,4,2024-04-07,,30.00,0.00,2.50,
 106,3,2024-04-08,shipped,,0.00,4.00,SPRING
+107,1,2024-04-09,paid,25.00,0.00,3.00,

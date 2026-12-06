@@ -1,5 +1,6 @@
 """Command line interface."""
 
+from collections import Counter
 from pathlib import Path
 from typing import Annotated
 
@@ -7,7 +8,10 @@ import typer
 
 from tripwire import __version__
 from tripwire.artifacts import ArtifactError, load_artifacts
+from tripwire.cardinality import Cardinality
+from tripwire.config import ConfigError, load_config
 from tripwire.parsing import make_schema, parse_artifacts
+from tripwire.profile import Profiler, ProfileUnavailable, open_backend
 from tripwire.rules import Finding, detect_models
 
 app = typer.Typer(help="Find SQL patterns in a dbt project that silently return wrong results.")
@@ -39,11 +43,50 @@ def scan(
             help="SQL dialect (duckdb, snowflake). Defaults to the manifest adapter type.",
         ),
     ] = None,
+    config: Annotated[
+        Path | None,
+        typer.Option("--config", help="Path to tripwire.yml. Default: ./tripwire.yml if present."),
+    ] = None,
+    no_profile: Annotated[
+        bool,
+        typer.Option(
+            "--no-profile",
+            help="Do not query the data for join cardinality (case 2);"
+            " use only tests and SQL shape.",
+        ),
+    ] = False,
+    project_dir: Annotated[
+        Path | None,
+        typer.Option(
+            "--project-dir",
+            help="dbt project directory, for the profile connection. Default: the parent of the"
+            " manifest's directory.",
+        ),
+    ] = None,
+    profiles_dir: Annotated[
+        Path | None,
+        typer.Option(
+            "--profiles-dir",
+            help="Directory of profiles.yml. Default: as dbt (DBT_PROFILES_DIR, project, ~/.dbt).",
+        ),
+    ] = None,
+    target: Annotated[
+        str | None,
+        typer.Option("--target", help="dbt target for the profile. Default: as dbt."),
+    ] = None,
+    profile_db: Annotated[
+        Path | None,
+        typer.Option(
+            "--profile-db",
+            help="DuckDB file to profile in, instead of the one in the active dbt target.",
+        ),
+    ] = None,
 ) -> None:
     """Parse every model and report the silent-killer patterns found in it."""
     try:
+        settings = load_config(config)
         artifacts = load_artifacts(manifest, catalog, dialect)
-    except ArtifactError as e:
+    except (ArtifactError, ConfigError) as e:
         typer.echo(f"error: {e}", err=True)
         raise typer.Exit(EXIT_TOOL_ERROR) from e
 
@@ -54,12 +97,46 @@ def scan(
     for item in result.not_analyzable:
         typer.echo(f"  {item.node.unique_id}: {item.reason}")
 
-    findings = detect_models(
-        result.parsed,
-        artifacts.relations,
-        make_schema(artifacts.schema, artifacts.dialect),
-        artifacts.dialect,
+    profiler: Profiler | None = None
+    if no_profile:
+        typer.echo("Profile: off (--no-profile)")
+    else:
+        try:
+            backend = open_backend(
+                artifacts.adapter_type,
+                project_dir or manifest.resolve().parent.parent,
+                profiles_dir=profiles_dir,
+                target=target,
+                duckdb_path=profile_db,
+            )
+        except ProfileUnavailable as e:
+            typer.echo(f"Profile: unavailable ({e}); case 2 uses tests and SQL shape only")
+        else:
+            profiler = Profiler(backend, artifacts.dialect)
+            typer.echo(f"Profile: {backend.description}")
+
+    cardinality = Cardinality.from_artifacts(
+        artifacts, result.parsed, config=settings, profiler=profiler
     )
+    stats: Counter[str] = Counter()
+    try:
+        findings = detect_models(
+            result.parsed,
+            artifacts.relations,
+            make_schema(artifacts.schema, artifacts.dialect),
+            artifacts.dialect,
+            cardinality=cardinality,
+            stats=stats,
+        )
+    finally:
+        if profiler is not None:
+            profiler.close()
+    typer.echo(
+        f"Joins: {stats['one_side']} with a one side ({stats['not_profiled']} not profiled),"
+        f" {stats['many_to_many']} many_to_many"
+    )
+    if profiler is not None:
+        typer.echo(f"Profile queries: {profiler.queries}")
     typer.echo(f"Findings: {len(findings)}")
     if findings:
         typer.echo("")

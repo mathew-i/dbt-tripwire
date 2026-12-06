@@ -45,6 +45,24 @@ seeds:
         amount: decimal(10,2)
         reason: varchar
         refunded_at: timestamp
+    shipments:
+      +column_types:
+        shipment_id: integer
+        order_id: integer
+        carrier: varchar
+        tracking_number: varchar
+        shipped_at: timestamp
+    shipment_events:
+      +column_types:
+        event_id: integer
+        shipment_id: integer
+        event_type: varchar
+        event_at: timestamp
+    shipment_labels:
+      +column_types:
+        label_id: integer
+        tracking_number: varchar
+        printed_at: timestamp
 
 models:
   tripwire_fixture:

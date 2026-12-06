@@ -18,3 +18,15 @@ sources:
               - not_null
       - name: payments
       - name: refunds
+      # Case 2 data profile. shipments has 201 rows: shipment_id repeats for 1 of 200 keys
+      # (0.5%, "one"), tracking_number for 3 of 198 keys (1.52%, "many").
+      - name: shipments
+        columns:
+          - name: tracking_number
+            data_tests:
+              # Contradicted by the data; the profile wins. warn, so `dbt build` passes.
+              - unique:
+                  config:
+                    severity: warn
+      - name: shipment_events
+      - name: shipment_labels

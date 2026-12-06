@@ -131,19 +131,29 @@ def test_c01_using_is_expanded() -> None:
     assert {r for _, _, r in cols(finding)} == {"key_left", "key_right"}
 
 
-# -------------------------------------------------------- case 2: fan-out (stub: both sides)
+# ------------------------------------------- case 2: fan-out (only the "one" side is reported)
 
 
-def test_c02_stub_reports_both_sides() -> None:
+def test_c02_reports_only_the_one_side() -> None:
+    sql = """
+        with per_order as (
+            select order_id, count(*) as n from db.main.payments group by order_id
+        )
+        select o.order_id, p.n from db.main.orders o
+        left join per_order p on o.order_id = p.order_id
+    """
+    (finding,) = detect(sql, 2)
+    assert cols(finding) == {("order_id", PAYMENTS, "one_side_key")}
+    assert (finding.one_side, finding.evidence) == ("right", "fallback_sql_shape")
+    assert "group by" in finding.note
+
+
+def test_c02_many_to_many_is_not_reported() -> None:
     sql = """
         select o.order_id from db.main.orders o
         left join db.main.payments p on o.order_id = p.order_id
     """
-    (finding,) = detect(sql, 2)
-    assert cols(finding) == {
-        ("order_id", ORDERS, "one_side_key"),
-        ("order_id", PAYMENTS, "one_side_key"),
-    }
+    assert detect(sql, 2) == []
 
 
 def test_c02_cross_join_is_not_reported() -> None:

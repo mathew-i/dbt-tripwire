@@ -69,7 +69,7 @@ def test_schema_has_models_and_sources(artifacts: Artifacts) -> None:
 def test_every_fixture_sql_model_is_parsed(parsed: ParseResult) -> None:
     not_analyzable = {(i.node.unique_id, i.reason) for i in parsed.not_analyzable}
     assert not_analyzable == {("model.tripwire_fixture.py_order_counts", "python model")}
-    assert len(parsed.parsed) == 15
+    assert len(parsed.parsed) == 17
 
 
 def test_every_table_maps_to_a_dependency(artifacts: Artifacts, parsed: ParseResult) -> None:

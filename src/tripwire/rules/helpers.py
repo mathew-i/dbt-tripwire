@@ -2,11 +2,35 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
-
 from sqlglot import exp
 
 from tripwire.rules.base import Finding, FindingColumn, ModelContext, is_null_preserving
+from tripwire.sqlutil import (
+    conjuncts,
+    join_equalities,
+    join_key_sides,
+    unparen,
+    walk_in_select,
+)
+
+__all__ = [
+    "conjuncts",
+    "has_is_null",
+    "is_literal",
+    "is_null_check",
+    "is_null_guarded",
+    "join_equalities",
+    "join_key_sides",
+    "make_finding",
+    "normalized_expression",
+    "null_propagating_columns",
+    "render",
+    "same_column",
+    "unguarded",
+    "unparen",
+    "unparen_parent",
+    "walk_in_select",
+]
 
 # Functions whose result is not NULL when an argument is NULL (they substitute a value).
 _GUARD_FUNCTIONS: tuple[type[exp.Expr], ...] = (exp.Coalesce,)  # IFNULL and NVL parse to this
@@ -29,12 +53,6 @@ _ADD_SUB: tuple[type[exp.Expr], ...] = (exp.Add, exp.Sub)
 
 def same_column(a: exp.Column, b: exp.Column) -> bool:
     return a.name == b.name and a.table == b.table
-
-
-def unparen(node: exp.Expr) -> exp.Expr:
-    while isinstance(node, exp.Paren):
-        node = node.this
-    return node
 
 
 def is_null_check(node: exp.Expr, column: exp.Column) -> bool:
@@ -140,22 +158,6 @@ def unguarded(columns: list[exp.Column], anchor: exp.Expr | None) -> list[exp.Co
     return [c for c in columns if not is_null_guarded(c, anchor)]
 
 
-def conjuncts(node: exp.Expr) -> Iterator[exp.Expr]:
-    node = unparen(node)
-    if isinstance(node, exp.And):
-        yield from conjuncts(node.this)
-        yield from conjuncts(node.expression)
-    else:
-        yield node
-
-
-def walk_in_select(node: exp.Expr) -> Iterator[exp.Expr]:
-    """Walk `node` without entering nested subqueries."""
-    for child in node.walk(prune=lambda n: n is not node and isinstance(n, exp.Query)):
-        if child is node or not isinstance(child, exp.Query):
-            yield child
-
-
 def is_literal(node: exp.Expr) -> bool:
     node = unparen(node)
     if isinstance(node, exp.Neg):
@@ -204,34 +206,3 @@ def make_finding(
         expression=normalized_expression(node, ctx.dialect),
         note=note,
     )
-
-
-def join_key_sides(join: exp.Join, predicate: exp.Expr) -> tuple[exp.Expr, exp.Expr] | None:
-    """For an equality in a join's ON, return (left operand, right operand).
-
-    The right operand is the one that reads the joined relation (`join.this`). Returns None when
-    the two operands do not read two different relations.
-    """
-    left, right = predicate.this, predicate.args.get("expression")
-    if not isinstance(left, exp.Expr) or not isinstance(right, exp.Expr):
-        return None
-    left_tables = {c.table for c in left.find_all(exp.Column)}
-    right_tables = {c.table for c in right.find_all(exp.Column)}
-    if not left_tables or not right_tables or left_tables & right_tables:
-        return None
-    joined = join.alias_or_name
-    if joined in left_tables and joined not in right_tables:
-        return right, left
-    return left, right
-
-
-def join_equalities(join: exp.Join, *, null_safe: bool) -> list[exp.Expr]:
-    """Equality predicates in a join's ON condition, outside subqueries.
-
-    `null_safe=True` also returns `IS NOT DISTINCT FROM`.
-    """
-    on = join.args.get("on")
-    if not isinstance(on, exp.Expr):
-        return []
-    types: tuple[type[exp.Expr], ...] = (exp.EQ, exp.NullSafeEQ) if null_safe else (exp.EQ,)
-    return [n for n in walk_in_select(on) if isinstance(n, types)]

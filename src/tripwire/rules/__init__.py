@@ -7,6 +7,7 @@ here: `FindingColumn.relation` is the node a column is read from inside the find
 from __future__ import annotations
 
 import contextlib
+from collections import Counter
 from collections.abc import Iterable, Sequence
 
 from sqlglot.errors import SqlglotError
@@ -14,6 +15,7 @@ from sqlglot.optimizer.annotate_types import annotate_types
 from sqlglot.schema import MappingSchema
 
 from tripwire.artifacts import RelationLookup
+from tripwire.cardinality import Cardinality
 from tripwire.parsing import ParsedModel
 from tripwire.rules.base import Finding, FindingColumn, ModelContext, Rule, Semantics
 from tripwire.rules.c01_join_null import JoinNullKey
@@ -74,11 +76,27 @@ def detect_model(
     *,
     semantics: Semantics = "snowflake",
     rules: Sequence[Rule] = ALL_RULES,
+    cardinality: Cardinality | None = None,
+    stats: Counter[str] | None = None,
 ) -> list[Finding]:
+    """Run `rules` on one model.
+
+    `cardinality` decides join sides for case 2; without it only the model's own SQL (its
+    CTEs) is used as evidence. `stats` collects summary counters such as `many_to_many`.
+    """
+    if cardinality is None:
+        cardinality = _default_cardinality([model], relations, dialect)
     # Column types from the catalog; rules 21 and 22 skip non-numeric operands.
     with contextlib.suppress(SqlglotError):
         annotate_types(model.tree, schema=schema, dialect=dialect)
-    ctx = ModelContext(model=model, relations=relations, dialect=dialect, semantics=semantics)
+    ctx = ModelContext(
+        model=model,
+        relations=relations,
+        dialect=dialect,
+        semantics=semantics,
+        cardinality=cardinality,
+        stats=stats if stats is not None else Counter(),
+    )
     findings: list[Finding] = []
     for rule in rules:
         findings.extend(rule.detect(ctx))
@@ -93,10 +111,35 @@ def detect_models(
     *,
     semantics: Semantics = "snowflake",
     rules: Sequence[Rule] = ALL_RULES,
+    cardinality: Cardinality | None = None,
+    stats: Counter[str] | None = None,
 ) -> list[Finding]:
+    models = list(models)
+    if cardinality is None:
+        cardinality = _default_cardinality(models, relations, dialect)
     findings: list[Finding] = []
     for model in models:
         findings.extend(
-            detect_model(model, relations, schema, dialect, semantics=semantics, rules=rules)
+            detect_model(
+                model,
+                relations,
+                schema,
+                dialect,
+                semantics=semantics,
+                rules=rules,
+                cardinality=cardinality,
+                stats=stats,
+            )
         )
     return findings
+
+
+def _default_cardinality(
+    models: Sequence[ParsedModel], relations: RelationLookup, dialect: str
+) -> Cardinality:
+    return Cardinality(
+        nodes={m.node.unique_id: m.node for m in models},
+        relations=relations,
+        parsed={m.node.unique_id: m for m in models},
+        dialect=dialect,
+    )

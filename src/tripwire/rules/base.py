@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from typing import Literal, Protocol
@@ -10,6 +11,7 @@ from sqlglot import exp
 from sqlglot.optimizer.scope import Scope, traverse_scope
 
 from tripwire.artifacts import RelationLookup, table_key
+from tripwire.cardinality import Cardinality
 from tripwire.parsing import ParsedModel
 
 Semantics = Literal["duckdb", "snowflake"]
@@ -49,6 +51,17 @@ class Finding:
     expression: str = field(default="", compare=False)
     """Normalized SQL of the expression; used for deduplication."""
     note: str = ""
+    one_side: str = ""
+    """Case 2: `left`, `right` or `both`."""
+    evidence: str = ""
+    """Case 2: what proves the "one" side (`profile`, `fallback_tested`,
+    `fallback_sql_shape`); `left:<kind> right:<kind>` when both sides are "one"."""
+    left_dup_ratio: float | None = None
+    """Case 2: measured share of duplicated keys on the left side; None when not profiled."""
+    right_dup_ratio: float | None = None
+    """Case 2: the same for the right side."""
+    profiled: bool = True
+    """Case 2: False when a "one" side was decided by the fallback (tests, SQL shape)."""
 
     def dedupe_key(self) -> tuple[str, int, str, tuple[FindingColumn, ...]]:
         return (self.model, self.case, self.expression, tuple(sorted(set(self.columns), key=_ck)))
@@ -66,12 +79,21 @@ class ModelContext:
     relations: RelationLookup
     dialect: str
     semantics: Semantics = "snowflake"
+    cardinality: Cardinality | None = None
+    stats: Counter[str] = field(default_factory=Counter)
+    """Counters for the scan summary, e.g. `many_to_many` joins dropped by case 2."""
     _scopes: dict[int, Scope] = field(default_factory=dict, init=False, repr=False)
+    _select_scopes: dict[int, Scope] = field(default_factory=dict, init=False, repr=False)
 
     def __post_init__(self) -> None:
         for scope in traverse_scope(self.model.tree):
+            self._select_scopes.setdefault(id(scope.expression), scope)
             for column in scope.columns:
                 self._scopes.setdefault(id(column), scope)
+
+    def scope_of(self, query: exp.Expr) -> Scope | None:
+        """The scope whose expression is `query` (a SELECT in this model)."""
+        return self._select_scopes.get(id(query))
 
     @property
     def tree(self) -> exp.Expr:
