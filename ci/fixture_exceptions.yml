@@ -1,0 +1,80 @@
+# CI baseline for the fixture (`make ci-baseline`). Every planted finding of
+# fixtures/dbt_fixture is accepted here, so the CI job (`make scan`) fails only on findings a
+# change introduces. Regenerate it when a new case is planted in the fixture on purpose.
+# Findings tripwire accepts. Each entry needs a `reason`; `fingerprint` ties it to one
+# expression, `expires` (YYYY-MM-DD) makes it fail again after that day.
+exceptions:
+  - case: 44
+    model: dim_customers
+    fingerprint: 7152a57e
+    reason: baseline 2026-12
+  - case: 44
+    model: dim_customers
+    fingerprint: de54dd0d
+    reason: baseline 2026-12
+  - case: 58
+    model: dim_customers
+    column: customer_key
+    fingerprint: df97647e
+    reason: baseline 2026-12
+  - case: 58
+    model: fct_order_events
+    column: order_id
+    fingerprint: 3402e328
+    reason: baseline 2026-12
+  - case: 5
+    model: fct_order_payments
+    fingerprint: 465eedca
+    reason: baseline 2026-12
+  - case: 22
+    model: fct_order_payments
+    fingerprint: e0fc42b6
+    reason: baseline 2026-12
+  - case: 1
+    model: fct_orders
+    column: customer_id
+    fingerprint: 2746701a
+    reason: baseline 2026-12
+  - case: 22
+    model: fct_orders
+    fingerprint: a95db2a0
+    reason: baseline 2026-12
+  - case: 58
+    model: fct_orders
+    column: customer_id
+    fingerprint: 66733a32
+    reason: baseline 2026-12
+  - case: 1
+    model: fct_orders_without_refunds
+    column: order_id
+    fingerprint: 2603c488
+    reason: baseline 2026-12
+  - case: 1
+    model: fct_shipment_events
+    column: shipment_id
+    fingerprint: 425ee0df
+    reason: baseline 2026-12
+  - case: 2
+    model: fct_shipment_events
+    column: shipment_id
+    fingerprint: b8d557ba
+    reason: baseline 2026-12
+  - case: 1
+    model: fct_shipment_labels
+    column: tracking_number
+    fingerprint: 0fc09e92
+    reason: baseline 2026-12
+  - case: 17
+    model: int_orders_enriched
+    column: status
+    fingerprint: 569a7eb5
+    reason: baseline 2026-12
+  - case: 21
+    model: int_orders_enriched
+    fingerprint: 2c98f0be
+    reason: baseline 2026-12
+  - case: 13
+    model: rpt_customers_without_orders
+    column: customer_id
+    fingerprint: e1beab50
+    reason: baseline 2026-12

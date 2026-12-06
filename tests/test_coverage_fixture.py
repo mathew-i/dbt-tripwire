@@ -170,7 +170,7 @@ def test_scan_prints_coverage(target_dir: Path, tmp_path: Path) -> None:
             str(tmp_path / "none.yml"),
         ],
     )
-    assert result.exit_code == 0, result.output
+    assert result.exit_code == 1, result.output
     assert (
         "Status: 16 failing (10 missing, 6 partially_covered, 0 exception_expired),"
         " 1 weakly_covered, 4 covered, 0 exception, 0 exception_orphaned" in result.stdout

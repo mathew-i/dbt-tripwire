@@ -30,3 +30,54 @@ jobs:
 
       - name: Test
         run: make test
+
+  # The tripwire gate on the fixture dbt project: fails only on findings that are not in the CI
+  # baseline (ci/fixture_exceptions.yml), i.e. on findings a change introduces.
+  tripwire:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: astral-sh/setup-uv@v10
+        with:
+          python-version: "3.11"
+          enable-cache: true
+
+      - name: Install
+        run: uv sync --locked
+
+      # dbt deps, seed, build, docs generate, compile on a fresh DuckDB file. The plan's empty
+      # DuckDB file is not enough here: the case 2 data profile needs rows (`dbt build`), and
+      # without it the fixture's findings differ from the baseline.
+      - name: dbt artifacts
+        run: make fixture
+
+      - name: tripwire scan
+        run: make scan FAIL_ON=missing,partially_covered,exception_expired
+
+      - name: Job summary
+        if: always()
+        run: |
+          if [ -f reports/tripwire-report.json ]; then
+            uv run python - >> "$GITHUB_STEP_SUMMARY" <<'EOF'
+          import json
+          r = json.load(open("reports/tripwire-report.json"))
+          s = r["summary"]
+          print("### tripwire")
+          print(f"{s['findings']} findings, {s['failing']} failing (fail on: {', '.join(r['fail_on'])})")
+          print(f"runtime: {r['runtime_seconds']} s")
+          print()
+          print("| status | findings |")
+          print("| --- | --- |")
+          for status, n in s["by_status"].items():
+              print(f"| {status} | {n} |")
+          EOF
+          fi
+
+      - name: Upload report
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: tripwire-report
+          path: reports/
+          if-no-files-found: ignore

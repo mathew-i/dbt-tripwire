@@ -4,7 +4,42 @@ Tripwire is a Python CLI that scans a dbt project for "silent killers": SQL patt
 without errors but return wrong results. See `tripwire-implementation-plan.md` for the plan and
 `lista-cichych-zabojcow.md` for the full list of patterns.
 
-Status: Phase 6 (test inventory and coverage).
+Status: Phase 7 (reporting, `suggest` and CI).
+
+## Quick start
+
+Run from the root of a dbt project, in the environment where dbt is installed:
+
+```sh
+dbt deps
+dbt build                      # or `dbt run --empty`; data is needed only for the case 2 profile
+dbt docs generate              # catalog.json: the column names tripwire resolves SQL with
+dbt compile                    # manifest.json with the compiled SQL of every model
+
+tripwire scan                                  # findings table, summary, exit code 0/1/2
+tripwire scan --out tripwire.csv --out tripwire.json
+tripwire suggest                               # yml snippets with the tests that are missing
+tripwire baseline                              # accept every current failing finding
+```
+
+Defaults: `target/manifest.json`, `target/catalog.json`, `./tripwire.yml` and
+`tripwire_exceptions.yml` in the project directory.
+
+## Statuses
+
+Every finding gets one status; exception entries that match nothing get `exception_orphaned`.
+
+| Status | Meaning | Fails by default |
+| --- | --- | --- |
+| `covered` | a sufficient test (or a `WHERE col IS NOT NULL`) on every path of every column | no |
+| `weakly_covered` | some path has only weak tests: `severity: warn`, a `where` config, disabled for the target, a constraint without an enforced contract | no (warning) |
+| `partially_covered` | the finding needs several tests (several columns, or case 5's two) and only some exist | yes |
+| `missing` | the walk reached the origin without a test; the origin is where to add one | yes |
+| `exception` | an entry in the exceptions file accepts the finding | no (info) |
+| `exception_expired` | the accepting entry is past its `expires` date | yes |
+| `exception_orphaned` | an exception entry that matches no failing finding: the code was fixed, moved, or got a test; remove the entry | no |
+
+`--fail-on` (or `fail_on` in `tripwire.yml`) picks the statuses that fail the scan.
 
 ## Development
 
@@ -25,7 +60,8 @@ compiled SQL is the same full-refresh form as on an empty database.
 uv run tripwire scan --manifest target/manifest.json --catalog target/catalog.json
 ```
 
-`--dialect` defaults to the adapter type in `manifest.json`. `scan` parses and qualifies every
+`--dialect` defaults to `dialect` in `tripwire.yml`, then to the adapter type in
+`manifest.json`. `scan` parses and qualifies every
 model, prints how many were parsed and which ones are not analyzable (Python models, unsupported
 syntax, columns missing from the catalog), then prints a table of findings: one row per column
 involved in a pattern, with the case number, the column's role, the relation it is read from
@@ -84,14 +120,7 @@ A `WHERE col IS NOT NULL` that stopped the walk (`guarded_by_filter`) also cover
 constraint without an enforced contract is weak: it is recorded and the walk goes on, since a
 full test may sit further up.
 
-| Status | When | Fails |
-| --- | --- | --- |
-| `covered` | a sufficient test on every path of every column | no |
-| `weakly_covered` | only weak tests on some path | no (warning) |
-| `partially_covered` | the finding needs several tests (several columns, or case 5's two) and only some exist | yes |
-| `missing` | the origin is reached without a test; the origin is where to add one | yes |
-| `exception` | an exception matches (see below) | no |
-| `exception_expired` | the matching exception is past `expires` | yes |
+The resulting statuses are described under Statuses above.
 
 A column with several origins (`UNION`) is as covered as its worst branch. Custom generic tests
 count once they are listed in `tripwire.yml` (`not_null_tests`, `uniqueness_tests`,
@@ -135,9 +164,73 @@ uv run tripwire baseline --manifest target/manifest.json --catalog target/catalo
 reason `baseline YYYY-MM`, keeping existing entries and comments. After it, `scan` reports 0
 failing findings, and only new expressions fail.
 
+### Reports and exit codes
+
+After the findings table, `scan` prints a summary of findings per case and status, the runtime
+and the result. `--out` writes the report to a file (repeat it for several files); the format
+comes from the extension (`.json`, anything else CSV) or from `--format csv|json`.
+
+The CSV has one row per finding column per origin (a column read from a `UNION` has one row
+per branch):
+
+| Column | What |
+| --- | --- |
+| `finding_id` | `F001`, … in report order; changes when findings are added, use `fingerprint` to track one |
+| `case`, `model`, `snippet` | case number, model name, the matched SQL |
+| `column`, `role` | the column as read in the model and its part in the pattern |
+| `path` | node names the walk passed, `>`-separated, finding model first |
+| `origin_node`, `origin_column`, `origin_kind` | where the walk stopped |
+| `coverage_status` | this path's coverage: `covered`, `weakly_covered`, `missing` |
+| `status` | the finding's status (see Statuses), the one `--fail-on` looks at |
+| `test_name`, `test_node`, `test_column` | the sufficient test on this path, else the nearest weak one |
+| `fingerprint`, `note` | stable id; rule note and the exception reason |
+
+The JSON report has the same data nested (finding > columns > origins with their coverage
+path and weak tests), the summary by status and case, orphaned exceptions, the runtime and the
+scan counters.
+
+| Exit code | When |
+| --- | --- |
+| 0 | no finding has a `--fail-on` status |
+| 1 | at least one does (default: `missing`, `partially_covered`, `exception_expired`) |
+| 2 | tool error: missing or invalid artifacts, `tripwire.yml` or exceptions file, bad option |
+
+`--fail-on none` never fails on findings; adding `exception_orphaned` also fails on stale
+exception entries.
+
+### Suggest
+
+```sh
+uv run tripwire suggest > suggested.yml
+```
+
+`suggest` prints, for every failing finding, the test that would cover each path without
+one, placed at the path's origin and grouped by the yml file that declares the node
+(`patch_path` of a model, the sources file of a source; a model without a yml file gets a new
+`<model>.yml` next to its SQL):
+
+| Case | Suggested test |
+| --- | --- |
+| 1, 13, 17, 21, 22, 44, 58 | `not_null` (the first column test in `not_null_tests`) |
+| 2 | `unique`; for a key of several columns `dbt_utils.unique_combination_of_columns` |
+| 5 | `relationships` from the left join key to the right key's relation; `not_null` on the filtered column |
+
+A comment above each test lists the findings it fixes. The snippets use `data_tests:`
+(`tests:` before dbt 1.8) and `arguments:` (from dbt 1.10), following the manifest's dbt
+version. Merge them into the files, then run `dbt test`: a failing new test means the data has
+the problem, and the SQL needs a fix instead. Findings no test can cover (a column read from
+the nullable side of an outer join in the finding model itself) get an exception entry with
+an empty `reason`; the scan refuses it until someone writes why the finding is acceptable.
+The scan summary goes to stderr, so stdout holds only the snippets.
+
+### Configuration
+
 `--config` points to `tripwire.yml` (default: `./tripwire.yml` if present):
 
 ```yaml
+dialect: duckdb                      # default: the manifest's adapter type; --dialect wins
+enabled_cases: [1, 2, 5, 13, 17, 21, 22, 44, 58]
+fail_on: [missing, partially_covered, exception_expired]   # --fail-on wins
 almost_unique_max_dup_ratio: 0.01    # data profile: max duplicated keys / distinct keys for "one"
 uniqueness_tests:                    # case 2 fallback and coverage: test -> kwarg with the key columns
   unique: column_name
@@ -154,6 +247,25 @@ null_preserving_functions:           # upstream walk continues through these (de
 A mapping given in `tripwire.yml` replaces its default, so list the default tests next to the
 custom ones.
 
+## CI
+
+`.github/workflows/ci.yml` has two jobs. `check` runs ruff, mypy and pytest. `tripwire` builds
+the fixture artifacts (`make fixture`) and runs the gate, `make scan`:
+
+```sh
+tripwire scan --exceptions ci/fixture_exceptions.yml \
+  --fail-on missing,partially_covered,exception_expired \
+  --out reports/tripwire-report.csv --out reports/tripwire-report.json
+```
+
+`ci/fixture_exceptions.yml` is the baseline of every finding planted in the fixture, so the
+job fails only on findings a change introduces; a change that only reformats SQL keeps every
+fingerprint and passes. The reports are uploaded as the `tripwire-report` artifact, and the
+job summary shows the counts per status and the runtime (about 0.1 s for the scan on the
+fixture, 10 s budget). After planting a new case on purpose, regenerate the baseline with
+`make ci-baseline`. The fixture is built with data (`dbt build`), not on an empty DuckDB file,
+because the case 2 profile measures the data, and without it the findings differ.
+
 ## Fixture
 
 `fixtures/dbt_fixture/` is a small dbt project on DuckDB where every in-scope case is planted on
@@ -162,3 +274,6 @@ it lists what must be reported and what must not be reported. Its yml files also
 (Phase 6): a test at the source, a test in the middle of a path, weak tests (`severity: warn`,
 `where`, disabled for the target), a custom generic test (`is_present`), a singular test and a
 test downstream of a finding; `expected_findings.yml` lists the coverage status of each.
+`tests/golden/fixture_report.csv` is the scan's CSV report of the fixture; regenerate it with
+`UPDATE_GOLDEN=1 uv run pytest tests/test_report.py` after an intended change, and review the
+diff.

@@ -49,6 +49,9 @@ class Node:
     patch_path: str | None = None
     meta: Mapping[str, Any] = field(default_factory=dict)
     """`meta` merged with `config.meta` (config wins). Read for `meta.tripwire.exceptions`."""
+    source_name: str | None = None
+    """For a source: the `name` of its `sources:` entry (the table is `name`)."""
+    package_name: str | None = None
 
     @property
     def has_sql(self) -> bool:
@@ -64,6 +67,8 @@ class Artifacts:
     adapter_type: str | None
     dbt_schema_version: str | None
     tests: TestIndex = field(default_factory=TestIndex)
+    dbt_version: str | None = None
+    """`metadata.dbt_version` of the manifest, e.g. `1.10.4`."""
 
     def sql_nodes(self) -> list[Node]:
         """Models and snapshots, sorted by unique_id."""
@@ -95,6 +100,8 @@ def _node_from_manifest(raw: Mapping[str, Any]) -> Node:
         original_file_path=raw.get("original_file_path"),
         patch_path=raw.get("patch_path"),
         meta={**(raw.get("meta") or {}), **((raw.get("config") or {}).get("meta") or {})},
+        source_name=raw.get("source_name"),
+        package_name=raw.get("package_name"),
     )
 
 
@@ -204,4 +211,5 @@ def load_artifacts(
         adapter_type=adapter_type,
         dbt_schema_version=metadata.get("dbt_schema_version"),
         tests=build_test_index(manifest, dialect),
+        dbt_version=metadata.get("dbt_version"),
     )

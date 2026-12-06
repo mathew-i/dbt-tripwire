@@ -17,3 +17,4 @@ fixtures/dbt_fixture/*.duckdb
 fixtures/dbt_fixture/*.duckdb.wal
 logs/
 fixtures/dbt_fixture/.user.yml
+reports/

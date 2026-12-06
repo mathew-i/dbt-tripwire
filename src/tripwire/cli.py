@@ -1,8 +1,9 @@
 """Command line interface."""
 
+import time
 from collections import Counter
-from collections.abc import Sequence
-from dataclasses import dataclass
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, field
 from datetime import date
 from pathlib import Path
 from typing import Annotated
@@ -12,11 +13,10 @@ import typer
 from tripwire import __version__
 from tripwire.artifacts import ArtifactError, Artifacts, load_artifacts
 from tripwire.cardinality import Cardinality
-from tripwire.config import ConfigError, load_config
+from tripwire.config import ConfigError, TripwireConfig, load_config, parse_statuses
 from tripwire.coverage import Coverage
 from tripwire.exceptions import (
     DEFAULT_EXCEPTIONS_FILE,
-    FAILING_STATUSES,
     ExceptionsError,
     LoadedException,
     Matcher,
@@ -28,7 +28,19 @@ from tripwire.exceptions import (
 from tripwire.lineage import Lineage, Origin
 from tripwire.parsing import make_schema, parse_artifacts
 from tripwire.profile import Profiler, ProfileUnavailable, open_backend
-from tripwire.rules import Finding, FindingColumn, detect_models
+from tripwire.report import (
+    ReportFormat,
+    ReportMeta,
+    exit_code,
+    failing,
+    finding_note,
+    render,
+    short,
+    status_counts,
+    summary_table,
+)
+from tripwire.rules import ALL_RULES, Finding, FindingColumn, detect_models
+from tripwire.suggest import Suggester, render_suggestions
 
 app = typer.Typer(help="Find SQL patterns in a dbt project that silently return wrong results.")
 
@@ -102,12 +114,47 @@ DEFAULT_MANIFEST = Path("target/manifest.json")
 DEFAULT_CATALOG = Path("target/catalog.json")
 
 
+FormatOpt = Annotated[
+    str | None,
+    typer.Option(
+        "--format",
+        help="Report format for every --out: csv or json. Default: from each file's extension"
+        " (.json is json, anything else csv).",
+    ),
+]
+OutOpt = Annotated[
+    list[Path] | None,
+    typer.Option(
+        "--out",
+        help="Write the report to this file; repeat for several files (e.g. .csv and .json).",
+    ),
+]
+FailOnOpt = Annotated[
+    str | None,
+    typer.Option(
+        "--fail-on",
+        help="Comma-separated statuses that make the scan exit 1, or `none`. Default:"
+        " `fail_on` in tripwire.yml (missing,partially_covered,exception_expired).",
+    ),
+]
+
+Log = Callable[[str], None]
+
+
 @dataclass
 class ScanResult:
     artifacts: Artifacts
     findings: list[Finding]
     orphaned: list[LoadedException]
     exceptions_path: Path
+    settings: TripwireConfig
+    runtime: float = 0.0
+    counts: dict[str, int] = field(default_factory=dict)
+
+
+def _fail(message: str) -> typer.Exit:
+    typer.echo(f"error: {message}", err=True)
+    return typer.Exit(EXIT_TOOL_ERROR)
 
 
 def _run(
@@ -121,28 +168,33 @@ def _run(
     profiles_dir: Path | None,
     target: str | None,
     profile_db: Path | None,
+    log: Log = typer.echo,
 ) -> ScanResult:
-    """Parse, detect, trace, check coverage and apply exceptions; print the summary lines."""
+    """Parse, detect, trace, check coverage and apply exceptions; log the summary lines."""
+    started = time.perf_counter()
     project = project_dir or manifest.resolve().parent.parent
     exceptions_path = exceptions or project / DEFAULT_EXCEPTIONS_FILE
     try:
         settings = load_config(config)
-        artifacts = load_artifacts(manifest, catalog, dialect)
+        artifacts = load_artifacts(manifest, catalog, dialect or settings.dialect)
         exception_set = load_exceptions(exceptions_path, artifacts.nodes)
     except (ArtifactError, ConfigError, ExceptionsError) as e:
-        typer.echo(f"error: {e}", err=True)
-        raise typer.Exit(EXIT_TOOL_ERROR) from e
+        raise _fail(str(e)) from e
 
     result = parse_artifacts(artifacts)
-    typer.echo(f"Dialect: {artifacts.dialect}")
-    typer.echo(f"Parsed: {len(result.parsed)}")
-    typer.echo(f"Not analyzable: {len(result.not_analyzable)}")
+    log(f"Dialect: {artifacts.dialect}")
+    log(f"Parsed: {len(result.parsed)}")
+    log(f"Not analyzable: {len(result.not_analyzable)}")
     for item in result.not_analyzable:
-        typer.echo(f"  {item.node.unique_id}: {item.reason}")
+        log(f"  {item.node.unique_id}: {item.reason}")
+    enabled = set(settings.enabled_cases)
+    rules = [r for r in ALL_RULES if r.case in enabled]
+    if len(rules) < len(ALL_RULES):
+        log(f"Cases: {', '.join(str(r.case) for r in rules) or 'none'} (enabled_cases)")
 
     profiler: Profiler | None = None
-    if no_profile:
-        typer.echo("Profile: off (--no-profile)")
+    if no_profile or 2 not in enabled:
+        log("Profile: off (--no-profile)" if no_profile else "Profile: off (case 2 disabled)")
     else:
         try:
             backend = open_backend(
@@ -153,10 +205,10 @@ def _run(
                 duckdb_path=profile_db,
             )
         except ProfileUnavailable as e:
-            typer.echo(f"Profile: unavailable ({e}); case 2 uses tests and SQL shape only")
+            log(f"Profile: unavailable ({e}); case 2 uses tests and SQL shape only")
         else:
             profiler = Profiler(backend, artifacts.dialect)
-            typer.echo(f"Profile: {backend.description}")
+            log(f"Profile: {backend.description}")
 
     cardinality = Cardinality.from_artifacts(
         artifacts, result.parsed, config=settings, profiler=profiler
@@ -171,6 +223,7 @@ def _run(
             artifacts.relations,
             make_schema(artifacts.schema, artifacts.dialect),
             artifacts.dialect,
+            rules=rules,
             cardinality=cardinality,
             lineage=lineage,
             stats=stats,
@@ -178,19 +231,19 @@ def _run(
     finally:
         if profiler is not None:
             profiler.close()
-    typer.echo(
+    log(
         f"Joins: {stats['one_side']} with a one side ({stats['not_profiled']} not profiled),"
         f" {stats['many_to_many']} many_to_many"
     )
     if profiler is not None:
-        typer.echo(f"Profile queries: {profiler.queries}")
-    typer.echo(
+        log(f"Profile queries: {profiler.queries}")
+    log(
         f"Lineage: {lineage.stats['walks']} columns traced,"
         f" {lineage.stats['node_steps']} upstream steps ({lineage.stats['cache_hits']} cached)"
     )
 
     findings = Coverage(artifacts.tests, settings, artifacts.dialect).apply(findings)
-    typer.echo(
+    log(
         f"Tests: {len(artifacts.tests.tests)} generic tests,"
         f" {len(artifacts.tests.constraints)} constraints indexed"
     )
@@ -198,10 +251,29 @@ def _run(
     matcher = Matcher(exception_set, artifacts.dialect, names=_names(artifacts))
     applied = apply_exceptions(findings, matcher)
     source = str(exceptions_path) if exceptions_path.exists() else "none"
-    typer.echo(f"Exceptions: {len(exception_set.entries)} (file: {source})")
+    log(f"Exceptions: {len(exception_set.entries)} (file: {source})")
     for later, earlier in exception_set.duplicates:
-        typer.echo(f"  warning: duplicate exception {later.describe()}, same as {earlier.source}")
-    return ScanResult(artifacts, applied.findings, applied.orphaned, exceptions_path)
+        log(f"  warning: duplicate exception {later.describe()}, same as {earlier.source}")
+    counts = {
+        "parsed": len(result.parsed),
+        "not_analyzable": len(result.not_analyzable),
+        "joins_one_side": stats["one_side"],
+        "joins_not_profiled": stats["not_profiled"],
+        "joins_many_to_many": stats["many_to_many"],
+        "profile_queries": profiler.queries if profiler is not None else 0,
+        "lineage_walks": lineage.stats["walks"],
+        "generic_tests": len(artifacts.tests.tests),
+        "exceptions": len(exception_set.entries),
+    }
+    return ScanResult(
+        artifacts,
+        applied.findings,
+        applied.orphaned,
+        exceptions_path,
+        settings,
+        time.perf_counter() - started,
+        counts,
+    )
 
 
 def _names(artifacts: Artifacts) -> dict[str, str]:
@@ -220,8 +292,16 @@ def scan(
     profiles_dir: ProfilesDirOpt = None,
     target: TargetOpt = None,
     profile_db: ProfileDbOpt = None,
+    out: OutOpt = None,
+    fmt: FormatOpt = None,
+    fail_on: FailOnOpt = None,
 ) -> None:
-    """Parse every model and report the silent-killer patterns found in it."""
+    """Parse every model and report the silent-killer patterns found in it.
+
+    Exit code: 0 when no finding has a `--fail-on` status, 1 when one does, 2 on errors.
+    """
+    outputs = [(path, _report_format(fmt, path)) for path in out or []]
+    fail_statuses = _fail_statuses(fail_on)
     result = _run(
         manifest,
         catalog,
@@ -235,11 +315,12 @@ def scan(
         profile_db,
     )
     findings = result.findings
-    statuses = Counter(f.status for f in findings)
-    failing = sum(n for s, n in statuses.items() if s in FAILING_STATUSES)
+    fail_statuses = fail_statuses if fail_statuses is not None else result.settings.fail_on
+    statuses = status_counts(findings, result.orphaned)
+    failed = failing(findings, result.orphaned, fail_statuses)
     typer.echo(f"Findings: {len(findings)}")
     typer.echo(
-        f"Status: {failing} failing ({statuses['missing']} missing,"
+        f"Status: {len(failed)} failing ({statuses['missing']} missing,"
         f" {statuses['partially_covered']} partially_covered,"
         f" {statuses['exception_expired']} exception_expired),"
         f" {statuses['weakly_covered']} weakly_covered, {statuses['covered']} covered,"
@@ -248,11 +329,54 @@ def scan(
     if findings:
         typer.echo("")
         typer.echo(format_findings(findings))
+        typer.echo("")
+        typer.echo(summary_table(findings))
     if result.orphaned:
         typer.echo("")
         typer.echo("Orphaned exceptions (match no finding; remove them):")
         for loaded in result.orphaned:
             typer.echo(f"  exception_orphaned  {loaded.describe()}")
+    if outputs:
+        meta = ReportMeta(
+            tripwire_version=__version__,
+            dialect=result.artifacts.dialect,
+            dbt_version=result.artifacts.dbt_version,
+            fail_on=fail_statuses,
+            runtime_seconds=round(result.runtime, 3),
+            counts=result.counts,
+        )
+        for path, report_format in outputs:
+            try:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(render(report_format, findings, result.orphaned, meta))
+            except OSError as e:
+                raise _fail(f"cannot write {path}: {e}") from e
+            typer.echo(f"Report: {path} ({report_format})")
+    typer.echo(f"Runtime: {result.runtime:.2f}s")
+    code = exit_code(findings, result.orphaned, fail_statuses)
+    on = ",".join(fail_statuses) or "none"
+    typer.echo(f"Result: {'FAIL' if code else 'PASS'} (--fail-on {on})")
+    raise typer.Exit(code)
+
+
+def _report_format(fmt: str | None, out: Path) -> ReportFormat:
+    value = fmt.lower() if fmt else ""
+    if not value:
+        return "json" if out.suffix.lower() == ".json" else "csv"
+    if value == "json":
+        return "json"
+    if value != "csv":
+        raise _fail(f"--format must be csv or json, not {fmt!r}")
+    return "csv"
+
+
+def _fail_statuses(value: str | None) -> list[str] | None:
+    if value is None:
+        return None
+    try:
+        return parse_statuses(value)
+    except ValueError as e:
+        raise _fail(f"--fail-on: {e}") from e
 
 
 @app.command()
@@ -293,11 +417,59 @@ def baseline(
         typer.echo(f"  {expired} findings with an expired exception were not renewed")
 
 
+@app.command()
+def suggest(
+    manifest: ManifestOpt = DEFAULT_MANIFEST,
+    catalog: CatalogOpt = DEFAULT_CATALOG,
+    dialect: DialectOpt = None,
+    config: ConfigOpt = None,
+    exceptions: ExceptionsOpt = None,
+    no_profile: NoProfileOpt = False,
+    project_dir: ProjectDirOpt = None,
+    profiles_dir: ProfilesDirOpt = None,
+    target: TargetOpt = None,
+    profile_db: ProfileDbOpt = None,
+) -> None:
+    """Print yml snippets with the tests that would cover the failing findings.
+
+    One test per path without one, at the path's origin, grouped by the yml file that declares
+    the node. Findings no test can cover get an exception entry to fill in. The scan summary
+    goes to stderr, so stdout holds only the snippets.
+    """
+    result = _run(
+        manifest,
+        catalog,
+        dialect,
+        config,
+        exceptions,
+        no_profile,
+        project_dir,
+        profiles_dir,
+        target,
+        profile_db,
+        log=lambda line: typer.echo(line, err=True),
+    )
+    nodes = result.artifacts.nodes
+    suggestions = Suggester(nodes, result.settings).build(result.findings)
+    typer.echo(
+        render_suggestions(
+            suggestions,
+            nodes,
+            dialect=result.artifacts.dialect,
+            dbt_version=result.artifacts.dbt_version,
+            all_findings=result.findings,
+            exceptions_file=result.exceptions_path.name,
+        ),
+        nl=False,
+    )
+    typer.echo(
+        f"Suggest: {len(suggestions.tests)} tests, {len(suggestions.untestable)} findings"
+        " no test can cover",
+        err=True,
+    )
+
+
 SNIPPET_WIDTH = 70
-
-
-def _short(unique_id: str) -> str:
-    return unique_id.rsplit(".", 1)[-1]
 
 
 def format_origins(origins: Sequence[Origin]) -> str:
@@ -342,18 +514,15 @@ def format_findings(findings: list[Finding]) -> str:
         snippet = " ".join(finding.snippet.split())
         if len(snippet) > SNIPPET_WIDTH:
             snippet = snippet[: SNIPPET_WIDTH - 3] + "..."
-        note = finding.note
-        if finding.exception_reason:
-            accepted = f"{finding.status}: {finding.exception_reason}"
-            note = f"{note}; {accepted}" if note else accepted
+        note = finding_note(finding)
         for column in finding.columns:
             rows.append(
                 (
                     str(finding.case),
-                    _short(finding.model),
+                    short(finding.model),
                     column.column,
                     column.role,
-                    _short(column.relation),
+                    short(column.relation),
                     format_origins(column.origins),
                     finding.status,
                     format_test(column),

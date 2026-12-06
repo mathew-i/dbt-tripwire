@@ -1,7 +1,8 @@
 """`tripwire.yml`: settings the team tunes without a code change.
 
 Phase 3 reads what join cardinality needs, Phase 4 the NULL-preserving allowlist of the
-upstream walk, Phase 6 the tests that count as coverage. Phase 7 adds the remaining settings.
+upstream walk, Phase 6 the tests that count as coverage, Phase 7 the dialect, the enabled cases
+and the statuses that fail a scan.
 """
 
 from __future__ import annotations
@@ -9,7 +10,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 DEFAULT_CONFIG_FILE = "tripwire.yml"
 
@@ -54,12 +55,40 @@ DEFAULT_NULL_PRESERVING_FUNCTIONS: tuple[str, ...] = (
 )
 
 
+# Cases tripwire has rules for, in the numbering of the silent killers list.
+ALL_CASES: tuple[int, ...] = (1, 2, 5, 13, 17, 21, 22, 44, 58)
+
+# Every status a finding (or an exception entry) can have in a scan.
+STATUSES: tuple[str, ...] = (
+    "covered",
+    "weakly_covered",
+    "partially_covered",
+    "missing",
+    "exception",
+    "exception_expired",
+    "exception_orphaned",
+)
+
+# Statuses that fail a scan (exit code 1) unless `fail_on` / `--fail-on` says otherwise.
+DEFAULT_FAIL_ON: tuple[str, ...] = ("missing", "partially_covered", "exception_expired")
+
+
 class ConfigError(Exception):
     """tripwire.yml cannot be read or is invalid."""
 
 
 class TripwireConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
+
+    dialect: str | None = None
+    """SQL dialect (`duckdb`, `snowflake`). `--dialect` wins; without either, the manifest's
+    adapter type."""
+
+    enabled_cases: list[int] = Field(default_factory=lambda: list(ALL_CASES))
+    """Cases to detect; the others are not run."""
+
+    fail_on: list[str] = Field(default_factory=lambda: list(DEFAULT_FAIL_ON))
+    """Statuses that make `tripwire scan` exit 1. `--fail-on` wins."""
 
     almost_unique_max_dup_ratio: float = Field(default=0.01, ge=0, le=1)
     """Data profile (case 2): a join side is "one" when duplicated keys / all distinct keys
@@ -84,6 +113,32 @@ class TripwireConfig(BaseModel):
     )
     """Upstream walk (Phase 4): functions it continues through. Any other expression around a
     column stops the walk with origin `computed`."""
+
+    @field_validator("enabled_cases")
+    @classmethod
+    def _known_cases(cls, value: list[int]) -> list[int]:
+        unknown = sorted(set(value) - set(ALL_CASES))
+        if unknown:
+            raise ValueError(f"unknown cases {unknown}; known: {list(ALL_CASES)}")
+        return value
+
+    @field_validator("fail_on")
+    @classmethod
+    def _known_statuses(cls, value: list[str]) -> list[str]:
+        return parse_statuses(value)
+
+
+def parse_statuses(values: list[str] | str) -> list[str]:
+    """Statuses from a list or a comma-separated string; `none` (or nothing) means none.
+
+    Raises ValueError on an unknown status.
+    """
+    items = values.split(",") if isinstance(values, str) else values
+    out = [s.strip().lower() for s in items if s.strip() and s.strip().lower() != "none"]
+    unknown = [s for s in out if s not in STATUSES]
+    if unknown:
+        raise ValueError(f"unknown status {', '.join(unknown)}; known: {', '.join(STATUSES)}")
+    return list(dict.fromkeys(out))
 
 
 def load_config(path: Path | None) -> TripwireConfig:

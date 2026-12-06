@@ -360,7 +360,7 @@ def write_baseline(path: Path, entries: Sequence[Mapping[str, Any]]) -> None:
     """
     if not entries:
         return
-    block = _render_entries(entries)
+    block = render_entries(entries)
     if not path.exists() or not path.read_text().strip():
         path.write_text(_HEADER + "exceptions:\n" + block)
         return
@@ -379,7 +379,7 @@ def write_baseline(path: Path, entries: Sequence[Mapping[str, Any]]) -> None:
     )
 
 
-def _render_entries(entries: Sequence[Mapping[str, Any]]) -> str:
+def render_entries(entries: Sequence[Mapping[str, Any]]) -> str:
     lines: list[str] = []
     for entry in entries:
         for i, (key, value) in enumerate(entry.items()):

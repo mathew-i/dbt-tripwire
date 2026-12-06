@@ -2,7 +2,17 @@ FIXTURE_DIR := fixtures/dbt_fixture
 DBT := uv run --directory $(FIXTURE_DIR) dbt
 DBT_FLAGS := --profiles-dir . --project-dir .
 
-.PHONY: fixture check lint typecheck test clean
+TARGET_DIR := $(FIXTURE_DIR)/target
+# Exceptions for the fixture in CI: the baseline of every planted finding, so CI fails only on
+# findings a change introduces. The fixture's own default (tripwire_exceptions.yml in the
+# fixture) stays absent, so tests and `scan` without --exceptions see every planted finding.
+CI_EXCEPTIONS := ci/fixture_exceptions.yml
+FAIL_ON := missing,partially_covered,exception_expired
+REPORT_DIR := reports
+TRIPWIRE_ARGS := --manifest $(TARGET_DIR)/manifest.json --catalog $(TARGET_DIR)/catalog.json \
+                 --project-dir $(FIXTURE_DIR) --exceptions $(CI_EXCEPTIONS)
+
+.PHONY: fixture check lint typecheck test clean scan ci-baseline
 
 ## Build the fixture artifacts (target/manifest.json, target/catalog.json) and its data.
 ## `dbt build` loads the seeds and builds every model with rows, so the case 2 data profile has
@@ -29,6 +39,20 @@ test:
 
 check: lint typecheck test
 
+## The CI gate: scan the fixture against the CI baseline; exit 1 on a new failing finding.
+scan:
+	uv run tripwire scan $(TRIPWIRE_ARGS) --fail-on $(FAIL_ON) \
+	    --out $(REPORT_DIR)/tripwire-report.csv --out $(REPORT_DIR)/tripwire-report.json
+
+## Rebuild the CI baseline from scratch, e.g. after planting a new case in the fixture.
+ci-baseline:
+	rm -f $(CI_EXCEPTIONS)
+	uv run tripwire baseline $(TRIPWIRE_ARGS)
+	{ echo "# CI baseline for the fixture (\`make ci-baseline\`). Every planted finding of"; \
+	  echo "# fixtures/dbt_fixture is accepted here, so the CI job (\`make scan\`) fails only on findings a"; \
+	  echo "# change introduces. Regenerate it when a new case is planted in the fixture on purpose."; \
+	  cat $(CI_EXCEPTIONS); } > $(CI_EXCEPTIONS).tmp && mv $(CI_EXCEPTIONS).tmp $(CI_EXCEPTIONS)
+
 clean:
-	rm -rf $(FIXTURE_DIR)/target $(FIXTURE_DIR)/dbt_packages $(FIXTURE_DIR)/logs \
+	rm -rf $(REPORT_DIR) $(FIXTURE_DIR)/target $(FIXTURE_DIR)/dbt_packages $(FIXTURE_DIR)/logs \
 	       $(FIXTURE_DIR)/fixture.duckdb $(FIXTURE_DIR)/fixture.duckdb.wal

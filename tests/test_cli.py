@@ -26,7 +26,8 @@ def test_scan_reports_parsed_and_not_analyzable(target_dir: Path) -> None:
             "duckdb",
         ],
     )
-    assert result.exit_code == 0, result.output
+    # The fixture's planted findings fail the scan.
+    assert result.exit_code == 1, result.output
     assert "Parsed: 17" in result.stdout
     assert "Not analyzable: 1" in result.stdout
     assert "model.tripwire_fixture.py_order_counts: python model" in result.stdout
@@ -85,7 +86,7 @@ def _scan_args(target_dir: Path) -> list[str]:
 
 def test_scan_no_profile(target_dir: Path) -> None:
     result = CliRunner().invoke(app, [*_scan_args(target_dir), "--no-profile"])
-    assert result.exit_code == 0, result.output
+    assert result.exit_code == 1, result.output
     assert "Profile: off (--no-profile)" in result.stdout
     assert "Joins: 4 with a one side (4 not profiled), 2 many_to_many" in result.stdout
     assert "not profiled" in result.stdout
@@ -94,7 +95,7 @@ def test_scan_no_profile(target_dir: Path) -> None:
 def test_scan_with_profile_db(target_dir: Path, fixture_dir: Path) -> None:
     args = [*_scan_args(target_dir), "--profile-db", str(fixture_dir / "fixture.duckdb")]
     result = CliRunner().invoke(app, args)
-    assert result.exit_code == 0, result.output
+    assert result.exit_code == 1, result.output
     assert "Joins: 5 with a one side (0 not profiled), 1 many_to_many" in result.stdout
 
 
@@ -102,6 +103,6 @@ def test_scan_profile_unavailable_falls_back(target_dir: Path, tmp_path: Path) -
     # A project dir without dbt_project.yml: the scan goes on with tests and SQL shape.
     args = [*_scan_args(target_dir), "--project-dir", str(tmp_path)]
     result = CliRunner().invoke(app, args)
-    assert result.exit_code == 0, result.output
+    assert result.exit_code == 1, result.output
     assert "Profile: unavailable (" in result.stdout
     assert "Joins: 4 with a one side (4 not profiled), 2 many_to_many" in result.stdout

@@ -19,7 +19,14 @@ ENRICHED = "model.tripwire_fixture.int_orders_enriched"
 UNSAFE_21 = "order_amount + shipping_fee as gross_amount,"
 
 
-def _run(command: str, manifest: Path, catalog: Path, project: Path, exceptions: Path) -> str:
+def _run(
+    command: str,
+    manifest: Path,
+    catalog: Path,
+    project: Path,
+    exceptions: Path,
+    exit_code: int = 0,
+) -> str:
     result = CliRunner().invoke(
         app,
         [
@@ -34,7 +41,7 @@ def _run(command: str, manifest: Path, catalog: Path, project: Path, exceptions:
             str(exceptions),
         ],
     )
-    assert result.exit_code == 0, result.output
+    assert result.exit_code == exit_code, result.output
     return result.stdout
 
 
@@ -124,10 +131,14 @@ def test_new_unsafe_expression_after_baseline_is_the_only_failing_one(
     manifest = _edited_manifest(
         target_dir, tmp_path, "select\n", "select\n    shipping_fee + discount as planted_total,\n"
     )
-    output = _run("scan", manifest, target_dir / "catalog.json", fixture_dir, baselined)
+    output = _run("scan", manifest, target_dir / "catalog.json", fixture_dir, baselined, 1)
     # shipping_fee has a (disabled) test, discount none: partially_covered.
     assert _status(output) == _counts(failing=1, partially_covered=1, exception=16)
-    failing = [line for line in output.splitlines() if re.search(r"\spartially_covered\s", line)]
+    failing = [
+        line
+        for line in output.splitlines()
+        if re.search(r"\spartially_covered\s", line) and not line.startswith("CASE ")
+    ]
     assert len(failing) == 2  # one row per column of the planted finding
     assert all(
         "int_orders_enriched" in r and "shipping_fee + stg_orders.discount" in r for r in failing
@@ -157,7 +168,12 @@ def test_expired_exception_fails_again(
     data["exceptions"][0]["expires"] = "2020-01-31"
     baselined.write_text(yaml.safe_dump(data, sort_keys=False))
     output = _run(
-        "scan", target_dir / "manifest.json", target_dir / "catalog.json", fixture_dir, baselined
+        "scan",
+        target_dir / "manifest.json",
+        target_dir / "catalog.json",
+        fixture_dir,
+        baselined,
+        1,
     )
     status = _status(output)
     assert (status["failing"], status["exception_expired"], status["exception"]) == (1, 1, 15)
@@ -182,7 +198,7 @@ def test_default_exceptions_file_is_in_the_project_dir(
             "--no-profile",
         ],
     )
-    assert result.exit_code == 0, result.output
+    assert result.exit_code == 1, result.output
     assert f"Exceptions: 1 (file: {project / 'tripwire_exceptions.yml'})" in result.stdout
     assert _status(result.stdout)["exception"] == 1
 
