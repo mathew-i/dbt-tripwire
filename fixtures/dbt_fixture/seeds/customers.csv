@@ -1,0 +1,6 @@
+customer_id,first_name,last_name,email,country,segment,national_id,valid_from
+1,Anna,Nowak,anna@example.com,pl,retail,PL-001,2024-01-01
+2,Jan,,jan@example.com,pl,,PL-002,2024-01-01
+3,,Smith,smith@example.com,gb,b2b,,2024-02-01
+4,Maria,Garcia,,es,retail,ES-004,2024-03-01
+5,Ola,Kowalska,ola@example.com,,b2b,PL-005,2024-03-15

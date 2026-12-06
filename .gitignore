@@ -1,0 +1,19 @@
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+dist/
+build/
+*.egg-info/
+
+# dbt fixture outputs
+fixtures/dbt_fixture/target/
+fixtures/dbt_fixture/dbt_packages/
+fixtures/dbt_fixture/logs/
+fixtures/dbt_fixture/package-lock.yml
+fixtures/dbt_fixture/*.duckdb
+fixtures/dbt_fixture/*.duckdb.wal
+logs/
+fixtures/dbt_fixture/.user.yml

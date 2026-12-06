@@ -1,0 +1,20 @@
+version: 2
+
+sources:
+  - name: shop
+    schema: raw
+    tables:
+      - name: orders
+        columns:
+          - name: order_id
+            data_tests:
+              - unique
+              - not_null
+      - name: customers
+        columns:
+          - name: customer_id
+            data_tests:
+              - unique
+              - not_null
+      - name: payments
+      - name: refunds

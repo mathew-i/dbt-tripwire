@@ -1,0 +1,533 @@
+# Expected findings for the fixture dbt project.
+#
+# This file is the contract for every later phase. `findings` must be reported, exactly these
+# and no others. `must_not_report` lists safe forms that no rule may report.
+#
+# Conventions
+# - Node ids are dbt unique_ids from target/manifest.json.
+# - `snippet` is a fragment of the model's compiled SQL. After whitespace is collapsed and case
+#   is ignored, it occurs in compiled_code (tests/test_fixture.py checks this).
+# - `columns[].relation` is the node the column is read from in the finding model.
+#   `columns[].role` is the column's part in the pattern.
+# - `columns[].origins` is where the upstream walk (Phase 4) stops. It is a list because a
+#   UNION ALL branches the walk. `kind` is one of:
+#     source             reached a source (seeds are loaded as sources, see dbt_project.yml)
+#     computed           the column is produced by an expression outside the NULL-preserving allowlist
+#     outer_join         the column is read from the nullable side of an outer join after the join
+#     guarded_by_filter  the model filters `col IS NOT NULL`
+#   `path` lists the nodes walked, from the finding model to the origin node.
+# - A column in a JOIN ... ON condition is traced into the joined relation. The outer_join stop
+#   applies only to references evaluated after the join (SELECT, WHERE, windows).
+# - Case 5 traces the filtered column into the right relation (Phase 6 needs not_null there),
+#   not stopping at the outer join.
+# - Case 2 reports only the "one" side key; `evidence` is the Phase 3 source that decides it.
+# - Case 44 `semantics`: CONCAT skips NULL on DuckDB and returns NULL on Snowflake. Findings
+#   with `semantics: [snowflake]` are reported only under Snowflake semantics, which is the
+#   default until Phase 8 adds the `semantics` setting.
+
+version: 1
+project: tripwire_fixture
+cases: [1, 2, 5, 13, 17, 21, 22, 44, 58]
+
+findings:
+  # ---------------------------------------------------------------- case 1: NULL in a join key
+  - id: U01
+    case: 1
+    model: model.tripwire_fixture.fct_orders
+    snippet: "o.customer_id = c.customer_id"
+    columns:
+      - column: customer_id
+        relation: model.tripwire_fixture.int_orders_enriched
+        role: key_left
+        origins:
+          - node: source.tripwire_fixture.shop.orders
+            column: customer_id
+            kind: source
+            path:
+              - model.tripwire_fixture.fct_orders
+              - model.tripwire_fixture.int_orders_enriched
+              - model.tripwire_fixture.stg_orders
+              - source.tripwire_fixture.shop.orders
+      - column: customer_id
+        relation: model.tripwire_fixture.stg_customers
+        role: key_right
+        origins:
+          - node: source.tripwire_fixture.shop.customers
+            column: customer_id
+            kind: source
+            path:
+              - model.tripwire_fixture.fct_orders
+              - model.tripwire_fixture.stg_customers
+              - source.tripwire_fixture.shop.customers
+
+  - id: U02
+    case: 1
+    model: model.tripwire_fixture.fct_order_payments
+    snippet: "o.order_id = p.order_id"
+    columns:
+      - column: order_id
+        relation: model.tripwire_fixture.stg_orders
+        role: key_left
+        origins:
+          - node: source.tripwire_fixture.shop.orders
+            column: order_id
+            kind: source
+            path:
+              - model.tripwire_fixture.fct_order_payments
+              - model.tripwire_fixture.stg_orders
+              - source.tripwire_fixture.shop.orders
+      - column: order_id
+        relation: model.tripwire_fixture.stg_payments
+        role: key_right
+        origins:
+          - node: model.tripwire_fixture.stg_payments
+            column: order_id
+            kind: guarded_by_filter
+            path:
+              - model.tripwire_fixture.fct_order_payments
+              - model.tripwire_fixture.stg_payments
+
+  - id: U03
+    case: 1
+    model: model.tripwire_fixture.fct_orders_without_refunds
+    snippet: "o.order_id = r.order_id"
+    columns:
+      - column: order_id
+        relation: model.tripwire_fixture.stg_orders
+        role: key_left
+        origins:
+          - node: source.tripwire_fixture.shop.orders
+            column: order_id
+            kind: source
+            path:
+              - model.tripwire_fixture.fct_orders_without_refunds
+              - model.tripwire_fixture.stg_orders
+              - source.tripwire_fixture.shop.orders
+      - column: order_id
+        relation: model.tripwire_fixture.stg_refunds
+        role: key_right
+        origins:
+          - node: source.tripwire_fixture.shop.refunds
+            column: order_id
+            kind: source
+            path:
+              - model.tripwire_fixture.fct_orders_without_refunds
+              - model.tripwire_fixture.stg_refunds
+              - source.tripwire_fixture.shop.refunds
+
+  # ---------------------------------------------- case 2: duplicate keys on the "one" side
+  - id: U04
+    case: 2
+    model: model.tripwire_fixture.fct_orders
+    snippet: "o.customer_id = c.customer_id"
+    one_side: right
+    evidence: tested  # unique on stg_customers.customer_id
+    columns:
+      - column: customer_id
+        relation: model.tripwire_fixture.stg_customers
+        role: one_side_key
+        origins:
+          - node: source.tripwire_fixture.shop.customers
+            column: customer_id
+            kind: source
+            path:
+              - model.tripwire_fixture.fct_orders
+              - model.tripwire_fixture.stg_customers
+              - source.tripwire_fixture.shop.customers
+
+  - id: U05
+    case: 2
+    model: model.tripwire_fixture.fct_order_payments
+    snippet: "o.order_id = p.order_id"
+    one_side: left  # 1:N orders -> payments; only the orders side is reported
+    evidence: tested  # unique on stg_orders.order_id
+    columns:
+      - column: order_id
+        relation: model.tripwire_fixture.stg_orders
+        role: one_side_key
+        origins:
+          - node: source.tripwire_fixture.shop.orders
+            column: order_id
+            kind: source
+            path:
+              - model.tripwire_fixture.fct_order_payments
+              - model.tripwire_fixture.stg_orders
+              - source.tripwire_fixture.shop.orders
+
+  - id: U06
+    case: 2
+    model: model.tripwire_fixture.fct_orders_without_refunds
+    snippet: "o.order_id = r.order_id"
+    one_side: left
+    evidence: tested  # unique on stg_orders.order_id
+    columns:
+      - column: order_id
+        relation: model.tripwire_fixture.stg_orders
+        role: one_side_key
+        origins:
+          - node: source.tripwire_fixture.shop.orders
+            column: order_id
+            kind: source
+            path:
+              - model.tripwire_fixture.fct_orders_without_refunds
+              - model.tripwire_fixture.stg_orders
+              - source.tripwire_fixture.shop.orders
+
+  # ------------------------------------ case 5: LEFT JOIN with a right-table filter in WHERE
+  - id: U07
+    case: 5
+    model: model.tripwire_fixture.fct_order_payments
+    snippet: "where p.payment_method = 'card'"
+    columns:
+      - column: order_id
+        relation: model.tripwire_fixture.stg_orders
+        role: join_key_left
+        origins:
+          - node: source.tripwire_fixture.shop.orders
+            column: order_id
+            kind: source
+            path:
+              - model.tripwire_fixture.fct_order_payments
+              - model.tripwire_fixture.stg_orders
+              - source.tripwire_fixture.shop.orders
+      - column: payment_method
+        relation: model.tripwire_fixture.stg_payments
+        role: filtered_right
+        origins:
+          - node: source.tripwire_fixture.shop.payments
+            column: payment_method  # LOWER() in stg_payments is NULL-preserving
+            kind: source
+            path:
+              - model.tripwire_fixture.fct_order_payments
+              - model.tripwire_fixture.stg_payments
+              - source.tripwire_fixture.shop.payments
+
+  # ------------------------------------------------- case 13: NOT IN (subquery) with NULLs
+  - id: U08
+    case: 13
+    model: model.tripwire_fixture.rpt_customers_without_orders
+    snippet: "where customer_id not in (select customer_id from"
+    columns:
+      - column: customer_id
+        relation: model.tripwire_fixture.stg_orders
+        role: subquery_column
+        origins:
+          - node: source.tripwire_fixture.shop.orders
+            column: customer_id
+            kind: source
+            path:
+              - model.tripwire_fixture.rpt_customers_without_orders
+              - model.tripwire_fixture.stg_orders
+              - source.tripwire_fixture.shop.orders
+
+  # ------------------------------------------------ case 17: col <> 'X' on a nullable column
+  - id: U09
+    case: 17
+    model: model.tripwire_fixture.int_orders_enriched
+    snippet: "status <> 'CANCELLED'"
+    columns:
+      - column: status
+        relation: model.tripwire_fixture.stg_orders
+        role: filtered
+        origins:
+          - node: source.tripwire_fixture.shop.orders
+            column: status  # UPPER() in stg_orders is NULL-preserving
+            kind: source
+            path:
+              - model.tripwire_fixture.int_orders_enriched
+              - model.tripwire_fixture.stg_orders
+              - source.tripwire_fixture.shop.orders
+
+  # --------------------------------------------------------- case 21: a + b, nullable operand
+  - id: U10
+    case: 21
+    model: model.tripwire_fixture.int_orders_enriched
+    snippet: "order_amount + shipping_fee as gross_amount"
+    columns:
+      - column: order_amount
+        relation: model.tripwire_fixture.stg_orders
+        role: operand
+        origins:
+          - node: source.tripwire_fixture.shop.orders
+            column: amount  # renamed to order_amount in stg_orders
+            kind: source
+            path:
+              - model.tripwire_fixture.int_orders_enriched
+              - model.tripwire_fixture.stg_orders
+              - source.tripwire_fixture.shop.orders
+      - column: shipping_fee
+        relation: model.tripwire_fixture.stg_orders
+        role: operand
+        origins:
+          - node: source.tripwire_fixture.shop.orders
+            column: shipping_fee
+            kind: source
+            path:
+              - model.tripwire_fixture.int_orders_enriched
+              - model.tripwire_fixture.stg_orders
+              - source.tripwire_fixture.shop.orders
+
+  # --------------------------------------------------------- case 22: a - b, nullable operand
+  - id: U11
+    case: 22
+    model: model.tripwire_fixture.fct_orders
+    snippet: "o.gross_amount - o.discount as net_amount"
+    columns:
+      - column: gross_amount
+        relation: model.tripwire_fixture.int_orders_enriched
+        role: operand
+        origins:
+          - node: model.tripwire_fixture.int_orders_enriched
+            column: gross_amount
+            kind: computed
+            path:
+              - model.tripwire_fixture.fct_orders
+              - model.tripwire_fixture.int_orders_enriched
+      - column: discount
+        relation: model.tripwire_fixture.int_orders_enriched
+        role: operand
+        origins:
+          - node: model.tripwire_fixture.int_orders_enriched
+            column: discount  # COALESCE(discount, 0): never NULL in fact; candidate for an exception
+            kind: computed
+            path:
+              - model.tripwire_fixture.fct_orders
+              - model.tripwire_fixture.int_orders_enriched
+
+  - id: U12
+    case: 22
+    model: model.tripwire_fixture.fct_order_payments
+    snippet: "p.payment_amount - p.payment_fee as net_payment"
+    columns:
+      - column: payment_amount
+        relation: model.tripwire_fixture.stg_payments
+        role: operand
+        origins:
+          - node: model.tripwire_fixture.fct_order_payments
+            column: payment_amount
+            kind: outer_join  # right side of LEFT JOIN
+            path:
+              - model.tripwire_fixture.fct_order_payments
+      - column: payment_fee
+        relation: model.tripwire_fixture.stg_payments
+        role: operand
+        origins:
+          - node: model.tripwire_fixture.fct_order_payments
+            column: payment_fee
+            kind: outer_join
+            path:
+              - model.tripwire_fixture.fct_order_payments
+
+  # ------------------------------------------------ case 44: CONCAT / || with a nullable arg
+  - id: U13
+    case: 44
+    model: model.tripwire_fixture.dim_customers
+    snippet: "first_name || ' ' || last_name as full_name"
+    columns:
+      - column: first_name
+        relation: model.tripwire_fixture.int_customers_keyed
+        role: arg
+        origins:
+          - node: source.tripwire_fixture.shop.customers
+            column: first_name
+            kind: source
+            path:
+              - model.tripwire_fixture.dim_customers
+              - model.tripwire_fixture.int_customers_keyed
+              - model.tripwire_fixture.stg_customers
+              - source.tripwire_fixture.shop.customers
+      - column: last_name
+        relation: model.tripwire_fixture.int_customers_keyed
+        role: arg
+        origins:
+          - node: source.tripwire_fixture.shop.customers
+            column: last_name
+            kind: source
+            path:
+              - model.tripwire_fixture.dim_customers
+              - model.tripwire_fixture.int_customers_keyed
+              - model.tripwire_fixture.stg_customers
+              - source.tripwire_fixture.shop.customers
+
+  - id: U14
+    case: 44
+    model: model.tripwire_fixture.dim_customers
+    snippet: "concat(first_name, ' ', last_name) as full_name_concat"
+    semantics: [snowflake]
+    note: "DuckDB/Snowflake difference"
+    columns:
+      - column: first_name
+        relation: model.tripwire_fixture.int_customers_keyed
+        role: arg
+        origins:
+          - node: source.tripwire_fixture.shop.customers
+            column: first_name
+            kind: source
+            path:
+              - model.tripwire_fixture.dim_customers
+              - model.tripwire_fixture.int_customers_keyed
+              - model.tripwire_fixture.stg_customers
+              - source.tripwire_fixture.shop.customers
+      - column: last_name
+        relation: model.tripwire_fixture.int_customers_keyed
+        role: arg
+        origins:
+          - node: source.tripwire_fixture.shop.customers
+            column: last_name
+            kind: source
+            path:
+              - model.tripwire_fixture.dim_customers
+              - model.tripwire_fixture.int_customers_keyed
+              - model.tripwire_fixture.stg_customers
+              - source.tripwire_fixture.shop.customers
+
+  # ----------------------------------------------- case 58: PARTITION BY a nullable column
+  - id: U15
+    case: 58
+    model: model.tripwire_fixture.fct_orders
+    snippet: "partition by o.customer_id"
+    columns:
+      - column: customer_id
+        relation: model.tripwire_fixture.int_orders_enriched
+        role: partition
+        origins:
+          - node: source.tripwire_fixture.shop.orders
+            column: customer_id
+            kind: source
+            path:
+              - model.tripwire_fixture.fct_orders
+              - model.tripwire_fixture.int_orders_enriched
+              - model.tripwire_fixture.stg_orders
+              - source.tripwire_fixture.shop.orders
+
+  - id: U16
+    case: 58
+    model: model.tripwire_fixture.fct_order_events
+    snippet: "partition by order_id"
+    columns:
+      - column: order_id
+        relation: model.tripwire_fixture.int_payment_events
+        role: partition
+        origins:  # UNION ALL: one origin per branch
+          - node: model.tripwire_fixture.stg_payments
+            column: order_id
+            kind: guarded_by_filter
+            path:
+              - model.tripwire_fixture.fct_order_events
+              - model.tripwire_fixture.int_payment_events
+              - model.tripwire_fixture.stg_payments
+          - node: source.tripwire_fixture.shop.refunds
+            column: order_id
+            kind: source
+            path:
+              - model.tripwire_fixture.fct_order_events
+              - model.tripwire_fixture.int_payment_events
+              - model.tripwire_fixture.stg_refunds
+              - source.tripwire_fixture.shop.refunds
+
+  - id: U17
+    case: 58
+    model: model.tripwire_fixture.dim_customers
+    snippet: "partition by customer_key"
+    columns:
+      - column: customer_key
+        relation: model.tripwire_fixture.int_customers_keyed
+        role: partition
+        origins:
+          - node: model.tripwire_fixture.int_customers_keyed
+            column: customer_key  # md5(...) surrogate key
+            kind: computed
+            path:
+              - model.tripwire_fixture.dim_customers
+              - model.tripwire_fixture.int_customers_keyed
+
+must_not_report:
+  - id: S01
+    case: 1
+    model: model.tripwire_fixture.fct_payment_refund_pairs
+    snippet: "p.order_id is not distinct from r.order_id"
+    why: "IS NOT DISTINCT FROM matches NULL keys"
+
+  - id: S02
+    case: 1
+    model: model.tripwire_fixture.rpt_customers_without_orders_safe
+    snippet: "where o.customer_id = c.customer_id"
+    why: "Correlated predicate inside NOT EXISTS, not a join"
+
+  - id: S03
+    case: 2
+    model: model.tripwire_fixture.fct_payment_refund_pairs
+    snippet: "p.order_id is not distinct from r.order_id"
+    why: "N:M join, neither side is 'one'; counted as many_to_many in the summary"
+
+  - id: S04
+    case: 5
+    model: model.tripwire_fixture.fct_orders_without_refunds
+    snippet: "where r.refund_id is null"
+    why: "IS NULL on the right table is the anti-join pattern"
+
+  - id: S05
+    case: 13
+    model: model.tripwire_fixture.rpt_customers_without_orders_safe
+    snippet: "not exists ("
+    why: "NOT EXISTS is not affected by NULLs"
+
+  - id: S06
+    case: 13
+    model: model.tripwire_fixture.rpt_customers_without_orders_safe
+    snippet: "where customer_id is not null"
+    why: "Subquery filters NULLs out"
+
+  - id: S07
+    case: 17
+    model: model.tripwire_fixture.int_orders_enriched
+    snippet: "(coupon_code <> 'TEST' or coupon_code is null)"
+    why: "OR col IS NULL keeps NULL rows"
+
+  - id: S08
+    case: 17
+    model: model.tripwire_fixture.fct_payment_refund_pairs
+    snippet: "coalesce(r.reason, '') <> 'fraud'"
+    why: "Filtered column wrapped in COALESCE"
+
+  - id: S09
+    case: 21
+    model: model.tripwire_fixture.int_orders_enriched
+    snippet: "coalesce(order_amount, 0) + coalesce(shipping_fee, 0) as gross_amount_safe"
+    why: "Both operands wrapped in COALESCE"
+
+  - id: S10
+    case: 21
+    model: model.tripwire_fixture.int_orders_enriched
+    snippet: "order_date + interval 30 day as due_date"
+    why: "Date + interval"
+
+  - id: S11
+    case: 22
+    model: model.tripwire_fixture.fct_order_payments
+    snippet: "ifnull(p.payment_amount, 0) - ifnull(p.payment_fee, 0) as net_payment_safe"
+    why: "Both operands wrapped in IFNULL"
+
+  - id: S12
+    case: 22
+    model: model.tripwire_fixture.int_orders_enriched
+    snippet: "order_date - interval 1 day as cutoff_date"
+    why: "Date - interval"
+
+  - id: S13
+    case: 44
+    model: model.tripwire_fixture.dim_customers
+    snippet: "coalesce(first_name, '') || ' ' || coalesce(last_name, '') as full_name_safe"
+    why: "Every nullable argument wrapped in COALESCE"
+
+  - id: S14
+    case: 44
+    model: model.tripwire_fixture.int_customers_keyed
+    snippet: "coalesce(national_id, '') || '|' || coalesce(cast(valid_from as varchar), '')"
+    why: "Every nullable argument wrapped in COALESCE"
+
+  - id: S15
+    case: 58
+    model: model.tripwire_fixture.fct_orders
+    snippet: "partition by coalesce(c.country_code, 'XX')"
+    why: "Partition expression wrapped in COALESCE"

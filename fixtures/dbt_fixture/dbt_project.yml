@@ -1,0 +1,56 @@
+name: tripwire_fixture
+version: "1.0.0"
+config-version: 2
+profile: tripwire_fixture
+
+model-paths: ["models"]
+seed-paths: ["seeds"]
+macro-paths: ["macros"]
+test-paths: ["tests"]
+target-path: target
+clean-targets: ["target", "dbt_packages"]
+
+seeds:
+  tripwire_fixture:
+    # Seeds play the role of raw source tables. Staging reads them through source(),
+    # so lineage ends at source.* nodes, as it would in a real project.
+    +schema: raw
+    customers:
+      +column_types:
+        customer_id: integer
+        valid_from: date
+    orders:
+      +column_types:
+        order_id: integer
+        customer_id: integer
+        order_date: date
+        status: varchar
+        amount: decimal(10,2)
+        discount: decimal(10,2)
+        shipping_fee: decimal(10,2)
+        coupon_code: varchar
+    payments:
+      +column_types:
+        payment_id: integer
+        order_id: integer
+        payment_method: varchar
+        amount: decimal(10,2)
+        fee: decimal(10,2)
+        paid_at: timestamp
+    refunds:
+      +column_types:
+        refund_id: integer
+        order_id: integer
+        payment_id: integer
+        amount: decimal(10,2)
+        reason: varchar
+        refunded_at: timestamp
+
+models:
+  tripwire_fixture:
+    staging:
+      +materialized: view
+    intermediate:
+      +materialized: view
+    marts:
+      +materialized: table
