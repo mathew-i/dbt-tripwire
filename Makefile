@@ -12,7 +12,12 @@ REPORT_DIR := reports
 TRIPWIRE_ARGS := --manifest $(TARGET_DIR)/manifest.json --catalog $(TARGET_DIR)/catalog.json \
                  --project-dir $(FIXTURE_DIR) --exceptions $(CI_EXCEPTIONS)
 
-.PHONY: fixture check lint typecheck test clean scan ci-baseline
+# Phase 7b: the PR gate scans only the models a change modifies, compared with the base
+# branch's manifest in STATE_DIR (`make state-manifest BASE_DIR=<checkout of the base branch>`).
+STATE_DIR := state
+BASE_DIR :=
+
+.PHONY: fixture check lint typecheck test clean scan scan-changed state-manifest ci-baseline
 
 ## Build the fixture artifacts (target/manifest.json, target/catalog.json) and its data.
 ## `dbt build` loads the seeds and builds every model with rows, so the case 2 data profile has
@@ -44,6 +49,21 @@ scan:
 	uv run tripwire scan $(TRIPWIRE_ARGS) --fail-on $(FAIL_ON) \
 	    --out $(REPORT_DIR)/tripwire-report.csv --out $(REPORT_DIR)/tripwire-report.json
 
+## The PR gate on changed models only: `--select state:modified` against STATE_DIR.
+scan-changed:
+	uv run tripwire scan $(TRIPWIRE_ARGS) --fail-on $(FAIL_ON) \
+	    --select state:modified --state $(STATE_DIR) \
+	    --out $(REPORT_DIR)/tripwire-changed.csv --out $(REPORT_DIR)/tripwire-changed.json
+
+## Parse the fixture of another checkout (BASE_DIR, e.g. the base branch) into STATE_DIR, the
+## manifest `state:modified` compares against. `dbt parse` needs no database.
+state-manifest:
+	@test -n "$(BASE_DIR)" || { echo "BASE_DIR is required"; exit 2; }
+	cd $(BASE_DIR)/$(FIXTURE_DIR) && \
+	    uv run --project $(CURDIR) dbt deps --profiles-dir . --project-dir . && \
+	    uv run --project $(CURDIR) dbt parse --profiles-dir . --project-dir . \
+	        --target-path $(abspath $(STATE_DIR))
+
 ## Rebuild the CI baseline from scratch, e.g. after planting a new case in the fixture.
 ci-baseline:
 	rm -f $(CI_EXCEPTIONS)
@@ -54,5 +74,5 @@ ci-baseline:
 	  cat $(CI_EXCEPTIONS); } > $(CI_EXCEPTIONS).tmp && mv $(CI_EXCEPTIONS).tmp $(CI_EXCEPTIONS)
 
 clean:
-	rm -rf $(REPORT_DIR) $(FIXTURE_DIR)/target $(FIXTURE_DIR)/dbt_packages $(FIXTURE_DIR)/logs \
+	rm -rf $(REPORT_DIR) $(STATE_DIR) $(FIXTURE_DIR)/target $(FIXTURE_DIR)/dbt_packages $(FIXTURE_DIR)/logs \
 	       $(FIXTURE_DIR)/fixture.duckdb $(FIXTURE_DIR)/fixture.duckdb.wal

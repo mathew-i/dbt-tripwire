@@ -57,27 +57,56 @@ jobs:
 
       - name: Job summary
         if: always()
-        run: |
-          if [ -f reports/tripwire-report.json ]; then
-            uv run python - >> "$GITHUB_STEP_SUMMARY" <<'EOF'
-          import json
-          r = json.load(open("reports/tripwire-report.json"))
-          s = r["summary"]
-          print("### tripwire")
-          print(f"{s['findings']} findings, {s['failing']} failing (fail on: {', '.join(r['fail_on'])})")
-          print(f"runtime: {r['runtime_seconds']} s")
-          print()
-          print("| status | findings |")
-          print("| --- | --- |")
-          for status, n in s["by_status"].items():
-              print(f"| {status} | {n} |")
-          EOF
-          fi
+        run: uv run python ci/job_summary.py reports/tripwire-report.json >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload report
         if: always()
         uses: actions/upload-artifact@v7
         with:
           name: tripwire-report
+          path: reports/
+          if-no-files-found: ignore
+
+  # Phase 7b: on a PR, scan only the models the PR modifies (`--select state:modified`), compared
+  # with the base branch's manifest. Lineage, tests and exceptions still see the whole project,
+  # so a finding is reported as in the full scan; a PR without model changes passes.
+  tripwire-changed:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - uses: astral-sh/setup-uv@v10
+        with:
+          python-version: "3.11"
+          enable-cache: true
+
+      - name: Install
+        run: uv sync --locked
+
+      - name: dbt artifacts
+        run: make fixture
+
+      - name: Base branch manifest
+        run: |
+          git worktree add "$RUNNER_TEMP/base" "origin/${{ github.base_ref }}"
+          make state-manifest BASE_DIR="$RUNNER_TEMP/base" STATE_DIR="$RUNNER_TEMP/state"
+
+      - name: tripwire scan (changed models)
+        run: make scan-changed STATE_DIR="$RUNNER_TEMP/state"
+
+      - name: Job summary
+        if: always()
+        run: >-
+          uv run python ci/job_summary.py reports/tripwire-changed.json "tripwire (changed models)"
+          >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload report
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: tripwire-changed-report
           path: reports/
           if-no-files-found: ignore

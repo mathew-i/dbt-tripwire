@@ -30,7 +30,7 @@ whose findings all became covered (a test was added) is reported as orphaned.
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import date
 from pathlib import Path
@@ -242,6 +242,9 @@ class Matcher:
     today: date = field(default_factory=date.today)
     used: set[int] = field(default_factory=set)
     """Indexes of entries that matched at least one finding."""
+    scope: Collection[str] | None = None
+    """unique_ids of the models a `--select` scan ran on; None for a full scan. Entries for
+    other models are neither used nor orphaned."""
 
     def decide(self, finding: Finding) -> Decision:
         best: dict[MatchLevel, list[tuple[int, LoadedException]]] = {}
@@ -264,8 +267,21 @@ class Matcher:
         return entry.expires is not None and entry.expires < self.today
 
     def orphaned(self) -> list[LoadedException]:
-        """Entries that matched no finding; call after `decide` ran on every finding."""
-        return [e for i, e in enumerate(self.exceptions.entries) if i not in self.used]
+        """Entries that matched no finding; call after `decide` ran on every finding.
+
+        In a `--select` scan only entries for a selected model can be orphaned.
+        """
+        return [
+            e
+            for i, e in enumerate(self.exceptions.entries)
+            if i not in self.used and self.in_scope(e.entry)
+        ]
+
+    def in_scope(self, entry: ExceptionEntry) -> bool:
+        """True when the entry's model was scanned (always in a full scan)."""
+        if self.scope is None:
+            return True
+        return any(self._same_model(entry.model, unique_id) for unique_id in self.scope)
 
     def _level(self, entry: ExceptionEntry, finding: Finding) -> MatchLevel | None:
         if entry.case != finding.case or not self._same_model(entry.model, finding.model):

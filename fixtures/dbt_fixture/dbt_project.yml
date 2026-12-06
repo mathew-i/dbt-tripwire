@@ -72,3 +72,9 @@ models:
       +materialized: view
     marts:
       +materialized: table
+      # Phase 7b: a tag on two marts, so `tripwire scan --select tag:finance` is tested
+      # against `dbt ls --select tag:finance`.
+      fct_orders:
+        +tags: ["finance"]
+      fct_order_payments:
+        +tags: ["finance"]

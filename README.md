@@ -223,6 +223,47 @@ the nullable side of an outer join in the finding model itself) get an exception
 an empty `reason`; the scan refuses it until someone writes why the finding is acceptable.
 The scan summary goes to stderr, so stdout holds only the snippets.
 
+### Model selection
+
+`scan`, `baseline` and `suggest` take dbt's own selector options, so you can check only the
+models you work on:
+
+```sh
+uv run tripwire scan --select fct_orders                 # one model
+uv run tripwire scan --select +fct_orders                # the model and its parents
+uv run tripwire scan --select tag:finance --exclude stg_orders
+uv run tripwire scan --select path:models/marts
+uv run tripwire scan --selector nightly                  # a selector from selectors.yml
+uv run tripwire scan --select state:modified --state prod-artifacts/
+uv run tripwire scan --changed-only                      # models whose .sql is staged in git
+```
+
+Tripwire asks dbt which models match (`dbt ls --resource-type model`, run in the project
+directory with `--profiles-dir` and `--target` passed through), so `dbt` must be on `PATH`.
+`dbt ls` writes its files to a temporary directory and never touches `target/manifest.json`.
+`state:` selectors need `--state`, a directory with the manifest.json to compare against
+(e.g. the production run's artifacts). `--changed-only` selects `path:<file>` for every
+`.sql` file staged in git (for a pre-commit hook); it cannot be combined with `--select`.
+
+The rules run only on the selected models. Lineage, the test index, the case 2 profile and
+the exceptions still see the whole project, so a finding in a selected model has the same
+origins, coverage and fingerprint as in a full scan; a test on an unselected staging model or
+source still covers it. Only `finding_id` differs, as it numbers the report's rows. Also:
+
+- `Scope: N of M models (...)` is logged; `Parsed:` and the not analyzable list still cover
+  the whole project, followed by how many of the selected models are not analyzable.
+- A selection with no model (e.g. `state:modified` on a PR that changes no model) prints
+  `Nothing to scan` and exits 0.
+- Exception entries for models outside the selection are neither applied nor reported as
+  `exception_orphaned`, so `--fail-on exception_orphaned` works on partial scans.
+- `baseline --select` adds entries only for the selected models' findings.
+- Selected models missing from the manifest (it is older than the project) are listed with a
+  hint to re-run `dbt compile`.
+- Ephemeral models are inlined into the models that use them; tripwire prints which models
+  to select to see their findings.
+- The JSON report has `selection` (the options, selected and total model counts); `null` for a
+  full scan.
+
 ### Configuration
 
 `--config` points to `tripwire.yml` (default: `./tripwire.yml` if present):
@@ -249,7 +290,7 @@ custom ones.
 
 ## CI
 
-`.github/workflows/ci.yml` has two jobs. `check` runs ruff, mypy and pytest. `tripwire` builds
+`.github/workflows/ci.yml` has three jobs. `check` runs ruff, mypy and pytest. `tripwire` builds
 the fixture artifacts (`make fixture`) and runs the gate, `make scan`:
 
 ```sh
@@ -265,6 +306,12 @@ job summary shows the counts per status and the runtime (about 0.1 s for the sca
 fixture, 10 s budget). After planting a new case on purpose, regenerate the baseline with
 `make ci-baseline`. The fixture is built with data (`dbt build`), not on an empty DuckDB file,
 because the case 2 profile measures the data, and without it the findings differ.
+
+On pull requests, `tripwire-changed` scans only the models the PR modifies. It parses the base
+branch's fixture into a state directory (`make state-manifest BASE_DIR=<base checkout>
+STATE_DIR=<dir>`, `dbt parse`, no database) and runs `make scan-changed STATE_DIR=<dir>`,
+i.e. `make scan` with `--select state:modified --state <dir>`. A PR that changes no model
+passes with `Nothing to scan`. Its reports are uploaded as `tripwire-changed-report`.
 
 ## Fixture
 

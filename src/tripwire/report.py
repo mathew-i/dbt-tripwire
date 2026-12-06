@@ -180,6 +180,9 @@ class ReportMeta:
     runtime_seconds: float | None = None
     counts: Mapping[str, int] = field(default_factory=dict)
     """Scan counters, e.g. `parsed`, `not_analyzable`, `profile_queries`."""
+    selection: Mapping[str, Any] | None = None
+    """`--select`/`--exclude`/`--selector`/`--state` and the selected model count; None for a
+    scan of the whole project."""
 
 
 def _hit_json(hit: TestHit) -> dict[str, Any]:
@@ -277,6 +280,7 @@ def report_json(
         "dbt_version": meta.dbt_version,
         "runtime_seconds": meta.runtime_seconds,
         "counts": dict(meta.counts),
+        "selection": dict(meta.selection) if meta.selection is not None else None,
         "fail_on": fail_on,
         "summary": {
             "findings": len(findings),

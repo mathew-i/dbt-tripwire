@@ -40,6 +40,18 @@ from tripwire.report import (
     summary_table,
 )
 from tripwire.rules import ALL_RULES, Finding, FindingColumn, detect_models
+from tripwire.selection import (
+    Scope,
+    SelectionArgs,
+    SelectionError,
+    changed_selectors,
+    changed_sql_files,
+    ephemeral_consumers,
+    is_ephemeral,
+    make_scope,
+    select_models,
+    split_selectors,
+)
 from tripwire.suggest import Suggester, render_suggestions
 
 app = typer.Typer(help="Find SQL patterns in a dbt project that silently return wrong results.")
@@ -110,6 +122,42 @@ ProfileDbOpt = Annotated[
     ),
 ]
 
+SelectOpt = Annotated[
+    list[str] | None,
+    typer.Option(
+        "--select",
+        "-s",
+        help="Run the rules only on these models, in dbt's selector syntax (fct_orders,"
+        " +fct_orders, tag:finance, path:models/marts, state:modified). Resolved with `dbt ls`;"
+        " lineage, tests and exceptions still see the whole project. Repeat or space-separate.",
+    ),
+]
+ExcludeOpt = Annotated[
+    list[str] | None,
+    typer.Option("--exclude", help="Models to leave out, in dbt's selector syntax."),
+]
+SelectorOpt = Annotated[
+    str | None,
+    typer.Option("--selector", help="A named selector from the project's selectors.yml."),
+]
+StateOpt = Annotated[
+    Path | None,
+    typer.Option(
+        "--state",
+        help="Directory with the manifest.json that state: selectors compare against"
+        " (e.g. the production run's artifacts).",
+    ),
+]
+
+ChangedOnlyOpt = Annotated[
+    bool,
+    typer.Option(
+        "--changed-only",
+        help="Scan only the models whose .sql files are staged in git (for a pre-commit hook);"
+        " the same as --select path:<file> for each. Nothing staged: nothing to scan.",
+    ),
+]
+
 DEFAULT_MANIFEST = Path("target/manifest.json")
 DEFAULT_CATALOG = Path("target/catalog.json")
 
@@ -150,6 +198,9 @@ class ScanResult:
     settings: TripwireConfig
     runtime: float = 0.0
     counts: dict[str, int] = field(default_factory=dict)
+    scope: Scope = field(default_factory=Scope)
+    nothing_to_scan: bool = False
+    """A `--select` scan whose selection holds no model of the manifest."""
 
 
 def _fail(message: str) -> typer.Exit:
@@ -168,6 +219,7 @@ def _run(
     profiles_dir: Path | None,
     target: str | None,
     profile_db: Path | None,
+    selection: SelectionArgs | None = None,
     log: Log = typer.echo,
 ) -> ScanResult:
     """Parse, detect, trace, check coverage and apply exceptions; log the summary lines."""
@@ -181,12 +233,33 @@ def _run(
     except (ArtifactError, ConfigError, ExceptionsError) as e:
         raise _fail(str(e)) from e
 
+    scope = _scope(selection, artifacts, project, profiles_dir, target, log)
+    if scope.selected is not None and not scope.selected:
+        log("Nothing to scan: the selection holds no model")
+        return ScanResult(
+            artifacts,
+            [],
+            [],
+            exceptions_path,
+            settings,
+            time.perf_counter() - started,
+            {"parsed": 0},
+            scope,
+            nothing_to_scan=True,
+        )
+
     result = parse_artifacts(artifacts)
     log(f"Dialect: {artifacts.dialect}")
     log(f"Parsed: {len(result.parsed)}")
     log(f"Not analyzable: {len(result.not_analyzable)}")
     for item in result.not_analyzable:
         log(f"  {item.node.unique_id}: {item.reason}")
+    if not scope.full:
+        selected_not_analyzable = sum(
+            1 for item in result.not_analyzable if scope.contains(item.node.unique_id)
+        )
+        log(f"  {selected_not_analyzable} of them selected")
+    selected = [p for p in result.parsed if scope.contains(p.node.unique_id)]
     enabled = set(settings.enabled_cases)
     rules = [r for r in ALL_RULES if r.case in enabled]
     if len(rules) < len(ALL_RULES):
@@ -219,7 +292,7 @@ def _run(
     stats: Counter[str] = Counter()
     try:
         findings = detect_models(
-            result.parsed,
+            selected,
             artifacts.relations,
             make_schema(artifacts.schema, artifacts.dialect),
             artifacts.dialect,
@@ -248,7 +321,9 @@ def _run(
         f" {len(artifacts.tests.constraints)} constraints indexed"
     )
 
-    matcher = Matcher(exception_set, artifacts.dialect, names=_names(artifacts))
+    matcher = Matcher(
+        exception_set, artifacts.dialect, names=_names(artifacts), scope=scope.selected
+    )
     applied = apply_exceptions(findings, matcher)
     source = str(exceptions_path) if exceptions_path.exists() else "none"
     log(f"Exceptions: {len(exception_set.entries)} (file: {source})")
@@ -256,6 +331,7 @@ def _run(
         log(f"  warning: duplicate exception {later.describe()}, same as {earlier.source}")
     counts = {
         "parsed": len(result.parsed),
+        "selected": len(selected),
         "not_analyzable": len(result.not_analyzable),
         "joins_one_side": stats["one_side"],
         "joins_not_profiled": stats["not_profiled"],
@@ -273,7 +349,69 @@ def _run(
         settings,
         time.perf_counter() - started,
         counts,
+        scope,
     )
+
+
+def _scope(
+    selection: SelectionArgs | None,
+    artifacts: Artifacts,
+    project: Path,
+    profiles_dir: Path | None,
+    target: str | None,
+    log: Log,
+) -> Scope:
+    """Resolve `--select` & co. with `dbt ls`; the whole project when none is given."""
+    if selection is None or not selection.active:
+        if selection is not None and selection.state is not None:
+            log("Scope: all models (--state without --select has no effect)")
+        return Scope()
+    select = selection.select
+    try:
+        if selection.changed_only:
+            files = changed_sql_files(project)
+            log(f"Changed: {len(files)} staged .sql files")
+            for file in files:
+                log(f"  {file}")
+            if not files:
+                return make_scope(selection, set(), artifacts.nodes)
+            select = changed_selectors(files)
+        ids = select_models(
+            project,
+            profiles_dir,
+            target,
+            select=select,
+            exclude=selection.exclude,
+            selector=selection.selector,
+            state=selection.state,
+        )
+    except SelectionError as e:
+        raise _fail(str(e)) from e
+    scope = make_scope(selection, ids, artifacts.nodes)
+    assert scope.selected is not None
+    log(f"Scope: {len(scope.selected)} of {scope.total_models} models ({selection.describe()})")
+    if scope.unknown:
+        log(
+            f"  warning: {len(scope.unknown)} selected models are not in the manifest; it is"
+            " older than the project, re-run `dbt compile` (and `dbt docs generate`):"
+        )
+        for unique_id in scope.unknown:
+            log(f"    {unique_id}")
+    nodes = artifacts.nodes
+    ephemeral = sorted(uid for uid in scope.selected if is_ephemeral(nodes[uid]))
+    for unique_id in ephemeral:
+        consumers = [nodes[c].name for c in ephemeral_consumers(unique_id, nodes)]
+        log(
+            f"  {nodes[unique_id].name} is ephemeral and inlined into"
+            f" {', '.join(consumers) or 'no model'}; its findings are reported there"
+        )
+    if ephemeral and len(ephemeral) == len(scope.selected):
+        consumers = sorted(
+            {nodes[c].name for uid in ephemeral for c in ephemeral_consumers(uid, nodes)}
+        )
+        hint = " ".join(consumers) if consumers else "the models that use them"
+        log(f"  only ephemeral models selected; select instead: --select {hint}")
+    return scope
 
 
 def _names(artifacts: Artifacts) -> dict[str, str]:
@@ -292,6 +430,11 @@ def scan(
     profiles_dir: ProfilesDirOpt = None,
     target: TargetOpt = None,
     profile_db: ProfileDbOpt = None,
+    select: SelectOpt = None,
+    exclude: ExcludeOpt = None,
+    selector: SelectorOpt = None,
+    state: StateOpt = None,
+    changed_only: ChangedOnlyOpt = False,
     out: OutOpt = None,
     fmt: FormatOpt = None,
     fail_on: FailOnOpt = None,
@@ -299,6 +442,8 @@ def scan(
     """Parse every model and report the silent-killer patterns found in it.
 
     Exit code: 0 when no finding has a `--fail-on` status, 1 when one does, 2 on errors.
+    With `--select`, the rules run on the selected models only; a selection without models
+    prints `Nothing to scan` and exits 0.
     """
     outputs = [(path, _report_format(fmt, path)) for path in out or []]
     fail_statuses = _fail_statuses(fail_on)
@@ -313,12 +458,15 @@ def scan(
         profiles_dir,
         target,
         profile_db,
+        _selection(select, exclude, selector, state, changed_only),
     )
     findings = result.findings
     fail_statuses = fail_statuses if fail_statuses is not None else result.settings.fail_on
     statuses = status_counts(findings, result.orphaned)
     failed = failing(findings, result.orphaned, fail_statuses)
-    typer.echo(f"Findings: {len(findings)}")
+    scope = result.scope
+    scoped = "" if scope.full else f" in {len(scope.selected or ())} selected models"
+    typer.echo(f"Findings: {len(findings)}{scoped}")
     typer.echo(
         f"Status: {len(failed)} failing ({statuses['missing']} missing,"
         f" {statuses['partially_covered']} partially_covered,"
@@ -344,6 +492,7 @@ def scan(
             fail_on=fail_statuses,
             runtime_seconds=round(result.runtime, 3),
             counts=result.counts,
+            selection=scope.to_json(),
         )
         for path, report_format in outputs:
             try:
@@ -355,8 +504,23 @@ def scan(
     typer.echo(f"Runtime: {result.runtime:.2f}s")
     code = exit_code(findings, result.orphaned, fail_statuses)
     on = ",".join(fail_statuses) or "none"
-    typer.echo(f"Result: {'FAIL' if code else 'PASS'} (--fail-on {on})")
+    where = "" if scope.full else f"; {scope.args.describe()}"
+    typer.echo(f"Result: {'FAIL' if code else 'PASS'} (--fail-on {on}{where})")
     raise typer.Exit(code)
+
+
+def _selection(
+    select: list[str] | None,
+    exclude: list[str] | None,
+    selector: str | None,
+    state: Path | None,
+    changed_only: bool = False,
+) -> SelectionArgs:
+    if changed_only and (select or selector):
+        raise _fail("--changed-only selects the staged .sql files; drop --select / --selector")
+    return SelectionArgs(
+        split_selectors(select), split_selectors(exclude), selector, state, changed_only
+    )
 
 
 def _report_format(fmt: str | None, out: Path) -> ReportFormat:
@@ -391,11 +555,16 @@ def baseline(
     profiles_dir: ProfilesDirOpt = None,
     target: TargetOpt = None,
     profile_db: ProfileDbOpt = None,
+    select: SelectOpt = None,
+    exclude: ExcludeOpt = None,
+    selector: SelectorOpt = None,
+    state: StateOpt = None,
 ) -> None:
     """Accept every current failing finding (`missing`, `partially_covered`): add it to the
     exceptions file with its fingerprint.
 
-    Existing entries are kept. Findings with an expired exception are not renewed.
+    Existing entries are kept. Findings with an expired exception are not renewed. With
+    `--select`, only findings in the selected models are added.
     """
     result = _run(
         manifest,
@@ -408,7 +577,11 @@ def baseline(
         profiles_dir,
         target,
         profile_db,
+        _selection(select, exclude, selector, state),
     )
+    if result.nothing_to_scan:
+        typer.echo(f"Baseline: nothing added to {result.exceptions_path}")
+        return
     entries = baseline_entries(result.findings, _names(result.artifacts), date.today())
     write_baseline(result.exceptions_path, entries)
     expired = sum(1 for f in result.findings if f.status == "exception_expired")
@@ -429,11 +602,16 @@ def suggest(
     profiles_dir: ProfilesDirOpt = None,
     target: TargetOpt = None,
     profile_db: ProfileDbOpt = None,
+    select: SelectOpt = None,
+    exclude: ExcludeOpt = None,
+    selector: SelectorOpt = None,
+    state: StateOpt = None,
 ) -> None:
     """Print yml snippets with the tests that would cover the failing findings.
 
     One test per path without one, at the path's origin, grouped by the yml file that declares
-    the node. Findings no test can cover get an exception entry to fill in. The scan summary
+    the node. Findings no test can cover get an exception entry to fill in. With `--select`,
+    only findings in the selected models count. The scan summary
     goes to stderr, so stdout holds only the snippets.
     """
     result = _run(
@@ -447,6 +625,7 @@ def suggest(
         profiles_dir,
         target,
         profile_db,
+        _selection(select, exclude, selector, state),
         log=lambda line: typer.echo(line, err=True),
     )
     nodes = result.artifacts.nodes
