@@ -7,6 +7,14 @@ models:
         data_tests:
           - unique
           - not_null
+          # Coverage (Phase 6), case 5 (U07): every order has a payment. Not true in the data,
+          # so a warning: weak, and without not_null on payment_method U07 is partially covered.
+          - relationships:
+              arguments:
+                to: ref('stg_payments')
+                field: order_id
+              config:
+                severity: warn
       - name: status
         data_tests:
           - accepted_values:

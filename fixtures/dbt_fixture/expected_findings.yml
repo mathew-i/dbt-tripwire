@@ -24,6 +24,12 @@
 #   (`profile` on the data that `make fixture` builds). `dup_ratio` is the measured share of
 #   duplicated keys per side (duplicated keys / distinct non-NULL keys); the side is "one" at
 #   <= 1%. No `meta.tripwire` setting is used anywhere in the fixture.
+# - `coverage` (Phase 6) is the finding's coverage status: `covered`, `weakly_covered`,
+#   `partially_covered` (some of the tests it needs exist) or `missing`. Per column,
+#   `coverage.test` / `coverage.node` name the nearest test on the column's path (a sufficient
+#   one first), from the relation the finding reads up to the origin. Tests on the finding model
+#   or downstream of it, and singular tests, never count. Without a test the origin is where to
+#   add one. Weak tests: `severity: warn`, a `where` config, disabled for the target.
 # - Case 44 `semantics`: CONCAT skips NULL on DuckDB and returns NULL on Snowflake. Findings
 #   with `semantics: [snowflake]` are reported only under Snowflake semantics, which is the
 #   default until Phase 8 adds the `semantics` setting.
@@ -38,10 +44,12 @@ findings:
     case: 1
     model: model.tripwire_fixture.fct_orders
     snippet: "o.customer_id = c.customer_id"
+    coverage: partially_covered
     columns:
       - column: customer_id
         relation: model.tripwire_fixture.int_orders_enriched
         role: key_left
+        coverage: {status: missing}  # singular test and fct_orders' not_null (downstream) do not count
         origins:
           - node: source.tripwire_fixture.shop.orders
             column: customer_id
@@ -54,6 +62,9 @@ findings:
       - column: customer_id
         relation: model.tripwire_fixture.stg_customers
         role: key_right
+        # Test in the middle of the path: the walk stops at stg_customers, before the not_null
+        # on source customers.customer_id.
+        coverage: {status: covered, test: dbt_expectations.expect_column_values_to_not_be_null, node: model.tripwire_fixture.stg_customers}
         origins:
           - node: source.tripwire_fixture.shop.customers
             column: customer_id
@@ -67,10 +78,12 @@ findings:
     case: 1
     model: model.tripwire_fixture.fct_order_payments
     snippet: "o.order_id = p.order_id"
+    coverage: covered
     columns:
       - column: order_id
         relation: model.tripwire_fixture.stg_orders
         role: key_left
+        coverage: {status: covered, test: not_null, node: model.tripwire_fixture.stg_orders}
         origins:
           - node: source.tripwire_fixture.shop.orders
             column: order_id
@@ -82,6 +95,7 @@ findings:
       - column: order_id
         relation: model.tripwire_fixture.stg_payments
         role: key_right
+        coverage: {status: covered, test: IS NOT NULL filter, node: model.tripwire_fixture.stg_payments}
         origins:
           - node: model.tripwire_fixture.stg_payments
             column: order_id
@@ -94,10 +108,12 @@ findings:
     case: 1
     model: model.tripwire_fixture.fct_orders_without_refunds
     snippet: "o.order_id = r.order_id"
+    coverage: partially_covered
     columns:
       - column: order_id
         relation: model.tripwire_fixture.stg_orders
         role: key_left
+        coverage: {status: covered, test: not_null, node: model.tripwire_fixture.stg_orders}
         origins:
           - node: source.tripwire_fixture.shop.orders
             column: order_id
@@ -109,6 +125,7 @@ findings:
       - column: order_id
         relation: model.tripwire_fixture.stg_refunds
         role: key_right
+        coverage: {status: missing}
         origins:
           - node: source.tripwire_fixture.shop.refunds
             column: order_id
@@ -122,10 +139,12 @@ findings:
     case: 1
     model: model.tripwire_fixture.fct_shipment_events
     snippet: "e.shipment_id = s.shipment_id"
+    coverage: partially_covered
     columns:
       - column: shipment_id
         relation: source.tripwire_fixture.shop.shipment_events
         role: key_left
+        coverage: {status: missing}
         origins:
           - node: source.tripwire_fixture.shop.shipment_events
             column: shipment_id
@@ -136,6 +155,7 @@ findings:
       - column: shipment_id
         relation: source.tripwire_fixture.shop.shipments
         role: key_right
+        coverage: {status: covered, test: not_null, node: source.tripwire_fixture.shop.shipments}  # test at the source
         origins:
           - node: source.tripwire_fixture.shop.shipments
             column: shipment_id
@@ -148,10 +168,12 @@ findings:
     case: 1
     model: model.tripwire_fixture.fct_shipment_labels
     snippet: "s.tracking_number = l.tracking_number"
+    coverage: partially_covered
     columns:
       - column: tracking_number
         relation: source.tripwire_fixture.shop.shipments
         role: key_left
+        coverage: {status: missing}
         origins:
           - node: source.tripwire_fixture.shop.shipments
             column: tracking_number
@@ -162,6 +184,7 @@ findings:
       - column: tracking_number
         relation: source.tripwire_fixture.shop.shipment_labels
         role: key_right
+        coverage: {status: weakly_covered, test: not_null, node: source.tripwire_fixture.shop.shipment_labels}  # severity warn
         origins:
           - node: source.tripwire_fixture.shop.shipment_labels
             column: tracking_number
@@ -175,6 +198,7 @@ findings:
     case: 2
     model: model.tripwire_fixture.fct_orders
     snippet: "o.customer_id = c.customer_id"
+    coverage: covered
     one_side: right
     evidence: profile  # stg_customers.customer_id via the `customers` CTE; also tested
     dup_ratio: {left: 0.5, right: 0.0}
@@ -182,6 +206,7 @@ findings:
       - column: customer_id
         relation: model.tripwire_fixture.stg_customers
         role: one_side_key
+        coverage: {status: covered, test: unique, node: model.tripwire_fixture.stg_customers}
         origins:
           - node: source.tripwire_fixture.shop.customers
             column: customer_id
@@ -195,6 +220,7 @@ findings:
     case: 2
     model: model.tripwire_fixture.fct_order_payments
     snippet: "o.order_id = p.order_id"
+    coverage: covered
     one_side: left  # 1:N orders -> payments; only the orders side is reported
     evidence: profile  # stg_orders.order_id; also tested
     dup_ratio: {left: 0.0, right: 0.25}
@@ -202,6 +228,7 @@ findings:
       - column: order_id
         relation: model.tripwire_fixture.stg_orders
         role: one_side_key
+        coverage: {status: covered, test: unique, node: model.tripwire_fixture.stg_orders}
         origins:
           - node: source.tripwire_fixture.shop.orders
             column: order_id
@@ -215,6 +242,7 @@ findings:
     case: 2
     model: model.tripwire_fixture.fct_orders_without_refunds
     snippet: "o.order_id = r.order_id"
+    coverage: covered
     one_side: left
     evidence: profile  # stg_orders.order_id; also tested
     dup_ratio: {left: 0.0, right: 0.5}
@@ -222,6 +250,7 @@ findings:
       - column: order_id
         relation: model.tripwire_fixture.stg_orders
         role: one_side_key
+        coverage: {status: covered, test: unique, node: model.tripwire_fixture.stg_orders}
         origins:
           - node: source.tripwire_fixture.shop.orders
             column: order_id
@@ -235,6 +264,7 @@ findings:
     case: 2
     model: model.tripwire_fixture.fct_shipment_events
     snippet: "e.shipment_id = s.shipment_id"
+    coverage: missing
     one_side: right  # no uniqueness test; 1 of 200 shipment_id keys repeats (0.5% <= 1%)
     evidence: profile
     dup_ratio: {left: 0.5, right: 0.005}
@@ -242,6 +272,7 @@ findings:
       - column: shipment_id
         relation: source.tripwire_fixture.shop.shipments
         role: one_side_key
+        coverage: {status: missing}
         origins:
           - node: source.tripwire_fixture.shop.shipments
             column: shipment_id
@@ -254,6 +285,7 @@ findings:
     case: 2
     model: model.tripwire_fixture.fct_shipment_labels
     snippet: "s.tracking_number = l.tracking_number"
+    coverage: weakly_covered
     # shipments has a (warn) unique test on tracking_number, but 3 of 198 keys repeat
     # (1.52% > 1%): the profile wins, shipments is "many" and the note names the contradiction.
     one_side: right
@@ -264,6 +296,7 @@ findings:
       - column: tracking_number
         relation: source.tripwire_fixture.shop.shipment_labels
         role: one_side_key
+        coverage: {status: weakly_covered, test: unique, node: source.tripwire_fixture.shop.shipment_labels}  # where config
         origins:
           - node: source.tripwire_fixture.shop.shipment_labels
             column: tracking_number
@@ -277,10 +310,12 @@ findings:
     case: 5
     model: model.tripwire_fixture.fct_order_payments
     snippet: "where p.payment_method = 'card'"
+    coverage: partially_covered
     columns:
       - column: order_id
         relation: model.tripwire_fixture.stg_orders
         role: join_key_left
+        coverage: {status: weakly_covered, test: relationships, node: model.tripwire_fixture.stg_orders}  # severity warn
         origins:
           - node: source.tripwire_fixture.shop.orders
             column: order_id
@@ -292,6 +327,7 @@ findings:
       - column: payment_method
         relation: model.tripwire_fixture.stg_payments
         role: filtered_right
+        coverage: {status: missing}  # no not_null on payment_method
         origins:
           - node: source.tripwire_fixture.shop.payments
             column: payment_method  # LOWER() in stg_payments is NULL-preserving
@@ -306,10 +342,12 @@ findings:
     case: 13
     model: model.tripwire_fixture.rpt_customers_without_orders
     snippet: "where customer_id not in (select customer_id from"
+    coverage: missing
     columns:
       - column: customer_id
         relation: model.tripwire_fixture.stg_orders
         role: subquery_column
+        coverage: {status: missing}
         origins:
           - node: source.tripwire_fixture.shop.orders
             column: customer_id
@@ -324,10 +362,12 @@ findings:
     case: 17
     model: model.tripwire_fixture.int_orders_enriched
     snippet: "status <> 'CANCELLED'"
+    coverage: missing
     columns:
       - column: status
         relation: model.tripwire_fixture.stg_orders
         role: filtered
+        coverage: {status: missing}  # accepted_values on stg_orders.status ignores NULL
         origins:
           - node: source.tripwire_fixture.shop.orders
             column: status  # UPPER() in stg_orders is NULL-preserving
@@ -342,10 +382,12 @@ findings:
     case: 21
     model: model.tripwire_fixture.int_orders_enriched
     snippet: "order_amount + shipping_fee as gross_amount"
+    coverage: partially_covered
     columns:
       - column: order_amount
         relation: model.tripwire_fixture.stg_orders
         role: operand
+        coverage: {status: missing}
         origins:
           - node: source.tripwire_fixture.shop.orders
             column: amount  # renamed to order_amount in stg_orders
@@ -357,6 +399,7 @@ findings:
       - column: shipping_fee
         relation: model.tripwire_fixture.stg_orders
         role: operand
+        coverage: {status: weakly_covered, test: not_null, node: source.tripwire_fixture.shop.orders}  # disabled for the target
         origins:
           - node: source.tripwire_fixture.shop.orders
             column: shipping_fee
@@ -371,10 +414,12 @@ findings:
     case: 22
     model: model.tripwire_fixture.fct_orders
     snippet: "o.gross_amount - o.discount as net_amount"
+    coverage: missing
     columns:
       - column: gross_amount
         relation: model.tripwire_fixture.int_orders_enriched
         role: operand
+        coverage: {status: missing}
         origins:
           - node: model.tripwire_fixture.int_orders_enriched
             column: gross_amount
@@ -385,6 +430,7 @@ findings:
       - column: discount
         relation: model.tripwire_fixture.int_orders_enriched
         role: operand
+        coverage: {status: missing}
         origins:
           - node: model.tripwire_fixture.int_orders_enriched
             column: discount  # COALESCE(discount, 0): never NULL in fact; candidate for an exception
@@ -397,10 +443,12 @@ findings:
     case: 22
     model: model.tripwire_fixture.fct_order_payments
     snippet: "p.payment_amount - p.payment_fee as net_payment"
+    coverage: missing
     columns:
       - column: payment_amount
         relation: model.tripwire_fixture.stg_payments
         role: operand
+        coverage: {status: missing}
         origins:
           - node: model.tripwire_fixture.fct_order_payments
             column: payment_amount
@@ -410,6 +458,7 @@ findings:
       - column: payment_fee
         relation: model.tripwire_fixture.stg_payments
         role: operand
+        coverage: {status: missing}
         origins:
           - node: model.tripwire_fixture.fct_order_payments
             column: payment_fee
@@ -422,10 +471,12 @@ findings:
     case: 44
     model: model.tripwire_fixture.dim_customers
     snippet: "first_name || ' ' || last_name as full_name"
+    coverage: missing
     columns:
       - column: first_name
         relation: model.tripwire_fixture.int_customers_keyed
         role: arg
+        coverage: {status: missing}
         origins:
           - node: source.tripwire_fixture.shop.customers
             column: first_name
@@ -438,6 +489,7 @@ findings:
       - column: last_name
         relation: model.tripwire_fixture.int_customers_keyed
         role: arg
+        coverage: {status: missing}
         origins:
           - node: source.tripwire_fixture.shop.customers
             column: last_name
@@ -452,12 +504,14 @@ findings:
     case: 44
     model: model.tripwire_fixture.dim_customers
     snippet: "concat(first_name, ' ', last_name) as full_name_concat"
+    coverage: missing
     semantics: [snowflake]
     note: "DuckDB/Snowflake difference"
     columns:
       - column: first_name
         relation: model.tripwire_fixture.int_customers_keyed
         role: arg
+        coverage: {status: missing}
         origins:
           - node: source.tripwire_fixture.shop.customers
             column: first_name
@@ -470,6 +524,7 @@ findings:
       - column: last_name
         relation: model.tripwire_fixture.int_customers_keyed
         role: arg
+        coverage: {status: missing}
         origins:
           - node: source.tripwire_fixture.shop.customers
             column: last_name
@@ -485,10 +540,12 @@ findings:
     case: 58
     model: model.tripwire_fixture.fct_orders
     snippet: "partition by o.customer_id"
+    coverage: missing
     columns:
       - column: customer_id
         relation: model.tripwire_fixture.int_orders_enriched
         role: partition
+        coverage: {status: missing}  # fct_orders' not_null on customer_id is downstream
         origins:
           - node: source.tripwire_fixture.shop.orders
             column: customer_id
@@ -503,10 +560,14 @@ findings:
     case: 58
     model: model.tripwire_fixture.fct_order_events
     snippet: "partition by order_id"
+    coverage: missing
     columns:
       - column: order_id
         relation: model.tripwire_fixture.int_payment_events
         role: partition
+        # The stg_payments branch is covered by its IS NOT NULL filter, the refunds branch
+        # has no test: the column is as covered as its worst branch.
+        coverage: {status: missing}
         origins:  # UNION ALL: one origin per branch
           - node: model.tripwire_fixture.stg_payments
             column: order_id
@@ -528,10 +589,12 @@ findings:
     case: 58
     model: model.tripwire_fixture.dim_customers
     snippet: "partition by customer_key"
+    coverage: missing
     columns:
       - column: customer_key
         relation: model.tripwire_fixture.int_customers_keyed
         role: partition
+        coverage: {status: missing}  # custom generic `is_present`; covered once tripwire.yml lists it
         origins:
           - node: model.tripwire_fixture.int_customers_keyed
             column: customer_key  # md5(...) surrogate key

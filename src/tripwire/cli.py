@@ -13,6 +13,7 @@ from tripwire import __version__
 from tripwire.artifacts import ArtifactError, Artifacts, load_artifacts
 from tripwire.cardinality import Cardinality
 from tripwire.config import ConfigError, load_config
+from tripwire.coverage import Coverage
 from tripwire.exceptions import (
     DEFAULT_EXCEPTIONS_FILE,
     FAILING_STATUSES,
@@ -27,7 +28,7 @@ from tripwire.exceptions import (
 from tripwire.lineage import Lineage, Origin
 from tripwire.parsing import make_schema, parse_artifacts
 from tripwire.profile import Profiler, ProfileUnavailable, open_backend
-from tripwire.rules import Finding, detect_models
+from tripwire.rules import Finding, FindingColumn, detect_models
 
 app = typer.Typer(help="Find SQL patterns in a dbt project that silently return wrong results.")
 
@@ -121,7 +122,7 @@ def _run(
     target: str | None,
     profile_db: Path | None,
 ) -> ScanResult:
-    """Parse, detect, trace and apply exceptions; print the scan summary lines."""
+    """Parse, detect, trace, check coverage and apply exceptions; print the summary lines."""
     project = project_dir or manifest.resolve().parent.parent
     exceptions_path = exceptions or project / DEFAULT_EXCEPTIONS_FILE
     try:
@@ -188,6 +189,12 @@ def _run(
         f" {lineage.stats['node_steps']} upstream steps ({lineage.stats['cache_hits']} cached)"
     )
 
+    findings = Coverage(artifacts.tests, settings, artifacts.dialect).apply(findings)
+    typer.echo(
+        f"Tests: {len(artifacts.tests.tests)} generic tests,"
+        f" {len(artifacts.tests.constraints)} constraints indexed"
+    )
+
     matcher = Matcher(exception_set, artifacts.dialect, names=_names(artifacts))
     applied = apply_exceptions(findings, matcher)
     source = str(exceptions_path) if exceptions_path.exists() else "none"
@@ -232,8 +239,10 @@ def scan(
     failing = sum(n for s, n in statuses.items() if s in FAILING_STATUSES)
     typer.echo(f"Findings: {len(findings)}")
     typer.echo(
-        f"Status: {failing} failing ({statuses['open']} open,"
+        f"Status: {failing} failing ({statuses['missing']} missing,"
+        f" {statuses['partially_covered']} partially_covered,"
         f" {statuses['exception_expired']} exception_expired),"
+        f" {statuses['weakly_covered']} weakly_covered, {statuses['covered']} covered,"
         f" {statuses['exception']} exception, {len(result.orphaned)} exception_orphaned"
     )
     if findings:
@@ -259,7 +268,8 @@ def baseline(
     target: TargetOpt = None,
     profile_db: ProfileDbOpt = None,
 ) -> None:
-    """Accept every current open finding: add it to the exceptions file with its fingerprint.
+    """Accept every current failing finding (`missing`, `partially_covered`): add it to the
+    exceptions file with its fingerprint.
 
     Existing entries are kept. Findings with an expired exception are not renewed.
     """
@@ -295,6 +305,23 @@ def format_origins(origins: Sequence[Origin]) -> str:
     return ", ".join(o.describe() for o in origins) or "-"
 
 
+def format_test(column: FindingColumn) -> str:
+    """The column's coverage: status and the nearest test, e.g. `covered: not_null on
+    stg_orders.order_id`."""
+    coverage = column.coverage
+    if coverage is None:
+        return "-"
+    if len(coverage.paths) > 1:
+        # UNION branches: one entry per path, e.g. `missing [covered: …; missing]`.
+        parts = []
+        for path in coverage.paths:
+            hit = path.test or (path.weak[0] if path.weak else None)
+            parts.append(f"{path.status}: {hit.describe()}" if hit else path.status)
+        return f"{coverage.status} [{'; '.join(parts)}]"
+    tests = coverage.tests()
+    return f"{coverage.status}: {tests[0].describe()}" if tests else coverage.status
+
+
 def format_findings(findings: list[Finding]) -> str:
     """A plain text table, one row per finding column."""
     header = (
@@ -305,6 +332,7 @@ def format_findings(findings: list[Finding]) -> str:
         "READ FROM",
         "ORIGIN",
         "STATUS",
+        "TEST",
         "FINGERPRINT",
         "SNIPPET",
         "NOTE",
@@ -328,6 +356,7 @@ def format_findings(findings: list[Finding]) -> str:
                     _short(column.relation),
                     format_origins(column.origins),
                     finding.status,
+                    format_test(column),
                     finding.fingerprint,
                     snippet,
                     note,

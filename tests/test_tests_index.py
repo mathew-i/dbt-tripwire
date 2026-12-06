@@ -95,3 +95,77 @@ def test_fixture_unique_keys(target_dir: Path) -> None:
     assert keys["model.tripwire_fixture.stg_payments"] == {("payment_id",)}
     assert keys["source.tripwire_fixture.shop.orders"] == {("order_id",)}
     assert keys["model.tripwire_fixture.stg_refunds"] == set()
+
+
+# ------------------------------------------------------------------------ Phase 6: coverage
+
+
+def test_weak_reasons_and_disabled_tests() -> None:
+    disabled = _test("d", "not_null", None, "fee")
+    disabled["test_metadata"]["kwargs"] = {
+        "column_name": "fee",
+        "model": "{{ get_where_subquery(source('raw', 'orders')) }}",
+    }
+    disabled["depends_on"] = {"nodes": []}  # dbt does not resolve disabled nodes
+    manifest = {
+        "nodes": {
+            "t1": _test("t1", "not_null", "model.p.a", "x", config={"severity": "warn"}),
+            "t2": _test("t2", "not_null", "model.p.a", "y", config={"where": "y > 0"}),
+            "t3": _test("t3", "not_null", "model.p.a", "z"),
+        },
+        "sources": {
+            "source.p.raw.orders": {
+                "unique_id": "source.p.raw.orders",
+                "source_name": "raw",
+                "name": "orders",
+                "resource_type": "source",
+            }
+        },
+        "disabled": {"d": [disabled]},
+    }
+    index = build_test_index(manifest, "duckdb")
+    names = {"not_null": "column_name"}
+    assert [t.weak_reason for t in index.column_tests("model.p.a", "x", names)] == ["severity warn"]
+    assert [t.weak_reason for t in index.column_tests("model.p.a", "y", names)] == ["where"]
+    assert [t.weak_reason for t in index.column_tests("model.p.a", "z", names)] == [""]
+    (fee,) = index.column_tests("source.p.raw.orders", "fee", names)
+    assert (fee.enabled, fee.weak_reason) == (False, "disabled")
+    # A disabled test never counts as uniqueness evidence.
+    assert index.unique_keys("source.p.raw.orders", DEFAULT_UNIQUENESS_TESTS) == []
+
+
+def test_constraints_know_whether_the_contract_is_enforced() -> None:
+    def model(uid: str, enforced: bool) -> dict[str, Any]:
+        return {
+            "unique_id": uid,
+            "resource_type": "model",
+            "config": {"contract": {"enforced": enforced}},
+            "columns": {"id": {"name": "id", "constraints": [{"type": "not_null"}]}},
+        }
+
+    manifest = {
+        "nodes": {"model.p.a": model("model.p.a", True), "model.p.b": model("model.p.b", False)}
+    }
+    index = build_test_index(manifest, "duckdb")
+    assert [c.weak_reason for c in index.constraints_for("model.p.a")] == [""]
+    assert [c.weak_reason for c in index.constraints_for("model.p.b")] == ["contract not enforced"]
+
+
+def test_relationships_test_knows_its_related_node() -> None:
+    test = _test(
+        "r",
+        "relationships",
+        "model.p.payments",
+        "order_id",
+        kwargs={"to": "ref('orders')", "field": "order_id"},
+        depends_on=["model.p.orders", "model.p.payments"],
+    )
+    index = build_test_index({"nodes": {"r": test}}, "duckdb")
+    (record,) = index.for_node("model.p.payments")
+    assert record.related_nodes == ("model.p.orders",)
+
+
+def test_fixture_disabled_test_is_indexed(target_dir: Path) -> None:
+    artifacts = load_artifacts(target_dir / "manifest.json", target_dir / "catalog.json")
+    (test,) = artifacts.tests.for_column("source.tripwire_fixture.shop.orders", "shipping_fee")
+    assert (test.name, test.weak_reason) == ("not_null", "disabled")

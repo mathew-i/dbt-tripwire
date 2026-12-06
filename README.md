@@ -4,7 +4,7 @@ Tripwire is a Python CLI that scans a dbt project for "silent killers": SQL patt
 without errors but return wrong results. See `tripwire-implementation-plan.md` for the plan and
 `lista-cichych-zabojcow.md` for the full list of patterns.
 
-Status: Phase 5 (exceptions and baseline).
+Status: Phase 6 (test inventory and coverage).
 
 ## Development
 
@@ -29,7 +29,7 @@ uv run tripwire scan --manifest target/manifest.json --catalog target/catalog.js
 model, prints how many were parsed and which ones are not analyzable (Python models, unsupported
 syntax, columns missing from the catalog), then prints a table of findings: one row per column
 involved in a pattern, with the case number, the column's role, the relation it is read from
-and its origin. Test coverage comes in a later phase.
+its origin, the finding's status and the test that covers the column (see "Coverage" below).
 
 Each finding column is walked upstream, through the model's CTEs and then through upstream
 models, until its origin: `source` (a source or seed), `computed` (any expression outside the
@@ -65,6 +65,38 @@ back to a uniqueness test or constraint, then to the SQL shape (`GROUP BY`, `DIS
 marked "not profiled". `--no-profile` uses only the fallback. Joins with no "one" side are
 counted as `many_to_many` and not reported.
 
+### Coverage
+
+For every finding column, tripwire looks for a declarative dbt test on the column's path: from
+the relation the finding reads the column from, up through every model the walk passes, to the
+origin. The first sufficient test stops the walk; the nodes above it are not checked. Tests on
+the finding model itself or downstream of it do not count, and neither do singular tests.
+
+| Case | Sufficient test on a path column |
+| --- | --- |
+| 1, 13, 17, 21, 22, 44, 58 | `not_null`, `dbt_expectations.expect_column_values_to_not_be_null`, a `not_null` or `primary_key` constraint |
+| 2 | `unique`, `dbt_utils.unique_combination_of_columns` (and the `dbt_expectations` uniqueness tests), a `primary_key` or `unique` constraint, on the "one" side key or a subset of it |
+| 5 | `relationships` from the left join key to the right join key, and not_null on the filtered right column: both |
+
+A `WHERE col IS NOT NULL` that stopped the walk (`guarded_by_filter`) also covers the column.
+`accepted_values` (it ignores NULL) and `unique` do not prove not-null. A test with
+`severity: warn`, a `where` config, disabled for the target the manifest was built for, or a
+constraint without an enforced contract is weak: it is recorded and the walk goes on, since a
+full test may sit further up.
+
+| Status | When | Fails |
+| --- | --- | --- |
+| `covered` | a sufficient test on every path of every column | no |
+| `weakly_covered` | only weak tests on some path | no (warning) |
+| `partially_covered` | the finding needs several tests (several columns, or case 5's two) and only some exist | yes |
+| `missing` | the origin is reached without a test; the origin is where to add one | yes |
+| `exception` | an exception matches (see below) | no |
+| `exception_expired` | the matching exception is past `expires` | yes |
+
+A column with several origins (`UNION`) is as covered as its worst branch. Custom generic tests
+count once they are listed in `tripwire.yml` (`not_null_tests`, `uniqueness_tests`,
+`relationship_tests`, see below).
+
 ### Exceptions and baseline
 
 Findings the team accepts go into `tripwire_exceptions.yml` at the root of the dbt project
@@ -84,9 +116,11 @@ exceptions:
 
 The same entries can live in a model's yml under `meta: {tripwire: {exceptions: [...]}}`
 (there `model` defaults to that model). The most specific entry decides: fingerprint, then
-model + case + column, then model + case. Each finding gets a status: `open` (no exception;
-fails), `exception` (accepted), `exception_expired` (the entry is past `expires`; fails
-again). Entries that match no finding are listed as `exception_orphaned`. An entry without a
+model + case + column, then model + case. A matched finding gets `exception` (accepted) or
+`exception_expired` (the entry is past `expires`; fails again); an unmatched one keeps its
+coverage status. `covered` findings need no exception and are not matched, so an entry whose
+findings all got a test is listed as `exception_orphaned`, like an entry that matches no
+finding. An entry without a
 `reason`, or with an unknown key, stops the scan with the file and line.
 
 The fingerprint is a short hash of the model, case, column names and the normalized SQL of the
@@ -97,7 +131,7 @@ finding.
 uv run tripwire baseline --manifest target/manifest.json --catalog target/catalog.json
 ```
 
-`baseline` adds every current `open` finding to the exceptions file with its fingerprint and
+`baseline` adds every current failing finding (`missing`, `partially_covered`) to the exceptions file with its fingerprint and
 reason `baseline YYYY-MM`, keeping existing entries and comments. After it, `scan` reports 0
 failing findings, and only new expressions fail.
 
@@ -105,15 +139,26 @@ failing findings, and only new expressions fail.
 
 ```yaml
 almost_unique_max_dup_ratio: 0.01    # data profile: max duplicated keys / distinct keys for "one"
-uniqueness_tests:                    # fallback: test name -> kwarg with the key columns
+uniqueness_tests:                    # case 2 fallback and coverage: test -> kwarg with the key columns
   unique: column_name
   dbt_utils.unique_combination_of_columns: combination_of_columns
+not_null_tests:                      # coverage: test name -> kwarg naming the column
+  not_null: column_name
+  dbt_expectations.expect_column_values_to_not_be_null: column_name
+relationship_tests:                  # coverage, case 5: test name -> kwarg with the target column
+  relationships: field
 null_preserving_functions:           # upstream walk continues through these (default below)
   [upper, lower, trim, ltrim, rtrim, cast, round, abs, substr]
 ```
+
+A mapping given in `tripwire.yml` replaces its default, so list the default tests next to the
+custom ones.
 
 ## Fixture
 
 `fixtures/dbt_fixture/` is a small dbt project on DuckDB where every in-scope case is planted on
 purpose, once in an unsafe form and once in a safe form. `expected_findings.yml` is the contract:
-it lists what must be reported and what must not be reported.
+it lists what must be reported and what must not be reported. Its yml files also plant coverage variants
+(Phase 6): a test at the source, a test in the middle of a path, weak tests (`severity: warn`,
+`where`, disabled for the target), a custom generic test (`is_present`), a singular test and a
+test downstream of a finding; `expected_findings.yml` lists the coverage status of each.

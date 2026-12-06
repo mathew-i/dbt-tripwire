@@ -10,6 +10,12 @@ sources:
             data_tests:
               - unique
               - not_null
+          # Coverage (Phase 6): disabled for this target, so a weak test (U10 shipping_fee).
+          - name: shipping_fee
+            data_tests:
+              - not_null:
+                  config:
+                    enabled: "{{ target.name == 'prod' }}"
       - name: customers
         columns:
           - name: customer_id
@@ -22,6 +28,10 @@ sources:
       # (0.5%, "one"), tracking_number for 3 of 198 keys (1.52%, "many").
       - name: shipments
         columns:
+          # Coverage (Phase 6): a test at the source (U18 key_right).
+          - name: shipment_id
+            data_tests:
+              - not_null
           - name: tracking_number
             data_tests:
               # Contradicted by the data; the profile wins. warn, so `dbt build` passes.
@@ -30,3 +40,15 @@ sources:
                     severity: warn
       - name: shipment_events
       - name: shipment_labels
+        columns:
+          # Coverage (Phase 6): weak tests only. One label has no tracking number, so not_null
+          # is a warning (U19 key_right); unique skips NULLs through `where` (U21, case 2).
+          # A filtered test does not count as Phase 3 fallback evidence either.
+          - name: tracking_number
+            data_tests:
+              - not_null:
+                  config:
+                    severity: warn
+              - unique:
+                  config:
+                    where: "tracking_number is not null"

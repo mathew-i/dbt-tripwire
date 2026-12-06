@@ -13,7 +13,7 @@ from sqlglot import exp
 from sqlglot.optimizer.scope import Scope
 
 from tripwire.cardinality import Evidence, JoinCardinality, SideCardinality
-from tripwire.rules.base import Finding, ModelContext
+from tripwire.rules.base import Finding, FindingColumn, ModelContext
 from tripwire.rules.helpers import make_finding
 
 
@@ -58,14 +58,16 @@ class JoinFanout:
                 ctx.stats["many_to_many"] += 1
                 continue
             ctx.stats["one_side"] += 1
-            keys: list[exp.Column] = []
+            columns: list[FindingColumn] = []
             evidence: list[tuple[str, Evidence, bool]] = []
             for name, side, side_keys in (
                 ("left", result.left, result.left_keys),
                 ("right", result.right, result.right_keys),
             ):
                 if side.evidence is not None:
-                    keys.extend(side_keys)
+                    columns.extend(
+                        ctx.finding_columns(side_keys, "one_side_key", mode="grain", group=name)
+                    )
                     evidence.append((name, side.evidence, side.profiled))
             kinds = (
                 evidence[0][1].kind
@@ -79,7 +81,7 @@ class JoinFanout:
                 ctx,
                 self.case,
                 join.args["on"],
-                ctx.finding_columns(keys, "one_side_key", mode="grain"),
+                columns,
                 note=note_for(result),
             )
             findings.append(

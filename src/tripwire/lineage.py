@@ -85,6 +85,13 @@ class Origin:
     """Nodes walked, from the finding model to `node`."""
     detail: str = field(default="", compare=False)
     """The computing expression for `computed`, the reason for other stops."""
+    columns: tuple[str, ...] = ()
+    """The column's name at each node of `path` (renames included); the first one is the name
+    the column is read under in the finding model. Coverage (Phase 6) looks up tests by it."""
+
+    def steps(self) -> tuple[tuple[str, str], ...]:
+        """`(node, column)` for every node of `path`."""
+        return tuple(zip(self.path, self.columns, strict=True))
 
     def describe(self) -> str:
         short = self.node.rsplit(".", 1)[-1]
@@ -419,7 +426,9 @@ class Lineage:
                 detail = f"relation {render(source, self.dialect or '')} not in manifest"
                 return [self._stop(unique_id, node_column, "unresolved", detail)]
             return [
-                replace(origin, path=(unique_id, *origin.path))
+                replace(
+                    origin, path=(unique_id, *origin.path), columns=(node_column, *origin.columns)
+                )
                 for origin in self.trace_column(upstream, column.name, mode, depth + 1)
             ]
         return [self._stop(unique_id, node_column, "computed", type(source).__name__)]
@@ -437,7 +446,7 @@ class Lineage:
 
     @staticmethod
     def _stop(unique_id: str, column: str, kind: OriginKind, detail: str = "") -> Origin:
-        return Origin(unique_id, column, kind, (unique_id,), detail)
+        return Origin(unique_id, column, kind, (unique_id,), detail, (column,))
 
 
 def _dedupe(origins: Iterable[Origin]) -> tuple[Origin, ...]:

@@ -18,10 +18,14 @@ A finding is matched by the most specific entry: one with its fingerprint, then 
 (model, case, column), then one with (model, case). An entry with a fingerprint matches only by
 fingerprint. Statuses:
 
-- `open`: no entry matches; the finding fails (Phase 6 refines this into coverage statuses);
+- no entry matches: the finding keeps its coverage status (`tripwire.coverage`: `covered`,
+  `weakly_covered`, `partially_covered`, `missing`; `open` when coverage was not computed);
 - `exception`: the deciding entry is valid; reported, never fails;
 - `exception_expired`: the deciding entry is past `expires`; the finding fails again;
 - `exception_orphaned`: an entry that matches no finding (the code was fixed or moved).
+
+A `covered` finding needs no exception: entries are not matched against it, so an entry
+whose findings all became covered (a test was added) is reported as orphaned.
 """
 
 from __future__ import annotations
@@ -42,7 +46,13 @@ from tripwire.sqlutil import normalize_column
 DEFAULT_EXCEPTIONS_FILE = "tripwire_exceptions.yml"
 
 Status = Literal["open", "exception", "exception_expired"]
-FAILING_STATUSES: frozenset[str] = frozenset({"open", "exception_expired"})
+"""`open` in a `Decision` means no entry matches; the finding keeps its coverage status."""
+FAILING_STATUSES: frozenset[str] = frozenset(
+    {"open", "missing", "partially_covered", "exception_expired"}
+)
+"""Statuses that fail a scan. `open` is a finding whose coverage was not computed."""
+UNACCEPTED_STATUSES: frozenset[str] = frozenset({"open", "missing", "partially_covered"})
+"""Failing statuses without an exception: what `baseline` accepts."""
 MatchLevel = Literal["fingerprint", "column", "model"]
 _LEVELS: tuple[MatchLevel, ...] = ("fingerprint", "column", "model")
 
@@ -283,15 +293,21 @@ class Applied:
 
 
 def apply_exceptions(findings: Iterable[Finding], matcher: Matcher) -> Applied:
-    """Set `status`, `exception_reason`, `exception_source` on every finding."""
+    """Set `status`, `exception_reason`, `exception_source` on every finding.
+
+    `covered` findings are kept as they are; a finding no entry matches keeps its status.
+    """
     out = []
     for finding in findings:
+        if finding.status == "covered":
+            out.append(finding)
+            continue
         decision = matcher.decide(finding)
         entry = decision.entry
         out.append(
             replace(
                 finding,
-                status=decision.status,
+                status=decision.status if entry else finding.status,
                 exception_reason=entry.entry.reason if entry else "",
                 exception_source=entry.source if entry else "",
             )
@@ -305,14 +321,16 @@ def apply_exceptions(findings: Iterable[Finding], matcher: Matcher) -> Applied:
 def baseline_entries(
     findings: Iterable[Finding], names: Mapping[str, str], today: date | None = None
 ) -> list[dict[str, Any]]:
-    """One entry per `open` finding (by fingerprint), with reason `baseline YYYY-MM`."""
+    """One entry per failing finding without an exception (`missing`, `partially_covered`,
+    or `open` when coverage was not computed), by fingerprint, with reason
+    `baseline YYYY-MM`."""
     today = today or date.today()
     reason = f"baseline {today:%Y-%m}"
     entries: list[dict[str, Any]] = []
     seen: set[str] = set()
     ordered = sorted(findings, key=lambda f: (f.model, f.case, f.snippet))
     for finding in ordered:
-        if finding.status != "open" or finding.fingerprint in seen:
+        if finding.status not in UNACCEPTED_STATUSES or finding.fingerprint in seen:
             continue
         seen.add(finding.fingerprint)
         entry: dict[str, Any] = {

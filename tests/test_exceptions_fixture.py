@@ -38,15 +38,32 @@ def _run(command: str, manifest: Path, catalog: Path, project: Path, exceptions:
     return result.stdout
 
 
+_KEYS = (
+    "failing",
+    "missing",
+    "partially_covered",
+    "exception_expired",
+    "weakly_covered",
+    "covered",
+    "exception",
+    "exception_orphaned",
+)
+
+
 def _status(output: str) -> dict[str, int]:
     match = re.search(
-        r"Status: (\d+) failing \((\d+) open, (\d+) exception_expired\), (\d+) exception,"
+        r"Status: (\d+) failing \((\d+) missing, (\d+) partially_covered,"
+        r" (\d+) exception_expired\), (\d+) weakly_covered, (\d+) covered, (\d+) exception,"
         r" (\d+) exception_orphaned",
         output,
     )
     assert match, output
-    keys = ("failing", "open", "exception_expired", "exception", "exception_orphaned")
-    return dict(zip(keys, map(int, match.groups()), strict=True))
+    return dict(zip(_KEYS, map(int, match.groups()), strict=True))
+
+
+def _counts(**nonzero: int) -> dict[str, int]:
+    # Not failing on the unmodified fixture, so never baselined: 1 weakly_covered, 4 covered.
+    return {**dict.fromkeys(_KEYS, 0), "weakly_covered": 1, "covered": 4, **nonzero}
 
 
 @pytest.fixture
@@ -60,7 +77,8 @@ def baselined(target_dir: Path, fixture_dir: Path, tmp_path: Path) -> Path:
         fixture_dir,
         exceptions,
     )
-    assert "Baseline: 21 exceptions added" in output
+    # Only failing findings (missing, partially_covered) are baselined: 16 of 21.
+    assert "Baseline: 16 exceptions added" in output
     return exceptions
 
 
@@ -79,20 +97,14 @@ def test_scan_after_baseline_has_no_failing_findings(
     baselined: Path, target_dir: Path, fixture_dir: Path
 ) -> None:
     entries = yaml.safe_load(baselined.read_text())["exceptions"]
-    assert len(entries) == 21
+    assert len(entries) == 16
     assert all(
         e["reason"].startswith("baseline 20") and len(e["fingerprint"]) == 8 for e in entries
     )
     output = _run(
         "scan", target_dir / "manifest.json", target_dir / "catalog.json", fixture_dir, baselined
     )
-    assert _status(output) == {
-        "failing": 0,
-        "open": 0,
-        "exception_expired": 0,
-        "exception": 21,
-        "exception_orphaned": 0,
-    }
+    assert _status(output) == _counts(exception=16)
     # A second baseline adds nothing.
     output = _run(
         "baseline",
@@ -102,7 +114,7 @@ def test_scan_after_baseline_has_no_failing_findings(
         baselined,
     )
     assert "Baseline: 0 exceptions added" in output
-    assert len(yaml.safe_load(baselined.read_text())["exceptions"]) == 21
+    assert len(yaml.safe_load(baselined.read_text())["exceptions"]) == 16
 
 
 def test_new_unsafe_expression_after_baseline_is_the_only_failing_one(
@@ -113,17 +125,12 @@ def test_new_unsafe_expression_after_baseline_is_the_only_failing_one(
         target_dir, tmp_path, "select\n", "select\n    shipping_fee + discount as planted_total,\n"
     )
     output = _run("scan", manifest, target_dir / "catalog.json", fixture_dir, baselined)
-    assert _status(output) == {
-        "failing": 1,
-        "open": 1,
-        "exception_expired": 0,
-        "exception": 21,
-        "exception_orphaned": 0,
-    }
-    open_rows = [line for line in output.splitlines() if re.search(r"\sopen\s", line)]
-    assert len(open_rows) == 2  # one row per column of the planted finding
+    # shipping_fee has a (disabled) test, discount none: partially_covered.
+    assert _status(output) == _counts(failing=1, partially_covered=1, exception=16)
+    failing = [line for line in output.splitlines() if re.search(r"\spartially_covered\s", line)]
+    assert len(failing) == 2  # one row per column of the planted finding
     assert all(
-        "int_orders_enriched" in r and "shipping_fee + stg_orders.discount" in r for r in open_rows
+        "int_orders_enriched" in r and "shipping_fee + stg_orders.discount" in r for r in failing
     )
 
 
@@ -137,13 +144,7 @@ def test_fixed_expression_leaves_an_orphaned_exception(
         "coalesce(order_amount, 0) + coalesce(shipping_fee, 0) as gross_amount,",
     )
     output = _run("scan", manifest, target_dir / "catalog.json", fixture_dir, baselined)
-    assert _status(output) == {
-        "failing": 0,
-        "open": 0,
-        "exception_expired": 0,
-        "exception": 20,
-        "exception_orphaned": 1,
-    }
+    assert _status(output) == _counts(exception=15, exception_orphaned=1)
     (orphan,) = [line for line in output.splitlines() if "exception_orphaned  " in line]
     assert "case 21 int_orders_enriched" in orphan
     assert f"{baselined}:" in orphan
@@ -159,7 +160,7 @@ def test_expired_exception_fails_again(
         "scan", target_dir / "manifest.json", target_dir / "catalog.json", fixture_dir, baselined
     )
     status = _status(output)
-    assert (status["failing"], status["exception_expired"], status["exception"]) == (1, 1, 20)
+    assert (status["failing"], status["exception_expired"], status["exception"]) == (1, 1, 15)
 
 
 def test_default_exceptions_file_is_in_the_project_dir(

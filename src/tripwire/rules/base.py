@@ -6,7 +6,7 @@ import hashlib
 from collections import Counter
 from collections.abc import Iterable
 from dataclasses import dataclass, field
-from typing import Literal, Protocol
+from typing import TYPE_CHECKING, Literal, Protocol
 
 from sqlglot import exp
 from sqlglot.optimizer.scope import Scope, traverse_scope
@@ -16,6 +16,9 @@ from tripwire.cardinality import Cardinality
 from tripwire.lineage import Lineage, Origin, TraceMode
 from tripwire.parsing import ParsedModel
 from tripwire.sqlutil import leaf_scopes, unwrap_null_preserving
+
+if TYPE_CHECKING:
+    from tripwire.coverage import ColumnCoverage, TestHit
 
 Semantics = Literal["duckdb", "snowflake"]
 
@@ -31,6 +34,10 @@ class FindingColumn:
     """The column's part in the pattern, e.g. `key_left`, `operand`, `partition`."""
     origins: tuple[Origin, ...] = field(default=(), compare=False)
     """Where the upstream walk stops (Phase 4); one per UNION branch. Empty without lineage."""
+    group: str = field(default="", compare=False)
+    """Case 2: the join side (`left` / `right`) the key column belongs to."""
+    coverage: ColumnCoverage | None = field(default=None, compare=False)
+    """The tests that protect this column (Phase 6); None before coverage is computed."""
 
 
 @dataclass(frozen=True)
@@ -55,8 +62,15 @@ class Finding:
     """Case 2: the same for the right side."""
     profiled: bool = True
     """Case 2: False when a "one" side was decided by the fallback (tests, SQL shape)."""
+    related: tuple[FindingColumn, ...] = field(default=(), compare=False)
+    """Columns coverage needs that are not reported: case 5's right join key, the target of
+    the `relationships` test from the left key."""
+    coverage_status: str = field(default="", compare=False)
+    """`covered`, `weakly_covered`, `partially_covered` or `missing` (Phase 6, see
+    `tripwire.coverage`); empty before coverage is computed."""
     status: str = field(default="open", compare=False)
-    """`open`, `exception` or `exception_expired` (see `tripwire.exceptions`)."""
+    """The coverage status, or `exception` / `exception_expired` when an exception matches
+    (see `tripwire.exceptions`). `open` before coverage is computed."""
     exception_reason: str = field(default="", compare=False)
     exception_source: str = field(default="", compare=False)
     """Where the matching exception entry is written (`path:line`)."""
@@ -64,6 +78,29 @@ class Finding:
     @property
     def fingerprint(self) -> str:
         return fingerprint(self.model, self.case, (c.column for c in self.columns), self.expression)
+
+    def tests(self) -> list[TestHit]:
+        """Tests found on the finding's paths: sufficient ones first, then weak ones."""
+        hits: list[TestHit] = []
+        for column in self.columns:
+            if column.coverage is not None:
+                hits.extend(h for h in column.coverage.tests() if h not in hits)
+        return sorted(hits, key=lambda h: bool(h.weak_reason))
+
+    @property
+    def test_name(self) -> str:
+        tests = self.tests()
+        return tests[0].name if tests else ""
+
+    @property
+    def test_node(self) -> str:
+        tests = self.tests()
+        return tests[0].node if tests else ""
+
+    @property
+    def test_column(self) -> str:
+        tests = self.tests()
+        return tests[0].column if tests else ""
 
     def dedupe_key(self) -> tuple[str, int, str, tuple[FindingColumn, ...]]:
         return (self.model, self.case, self.expression, tuple(sorted(set(self.columns), key=_ck)))
@@ -180,11 +217,12 @@ class ModelContext:
         *,
         mode: TraceMode = "null",
         outer_join_stop: bool = True,
+        group: str = "",
     ) -> list[FindingColumn]:
         """Finding columns for `columns`, with their origins when lineage is on.
 
         `mode="grain"` is case 2's walk; `outer_join_stop=False` traces a column read after an
-        outer join into its relation anyway (case 5).
+        outer join into its relation anyway (case 5). `group` is case 2's join side.
         """
         return [
             FindingColumn(
@@ -192,6 +230,7 @@ class ModelContext:
                 self.relation_of(c),
                 role,
                 self._origins(c, mode=mode, outer_join_stop=outer_join_stop),
+                group,
             )
             for c in columns
         ]

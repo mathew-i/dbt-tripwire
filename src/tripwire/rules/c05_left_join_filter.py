@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 from sqlglot import exp
 
 from tripwire.rules.base import Finding, ModelContext
@@ -46,10 +48,12 @@ class LeftJoinRightFilter:
                     continue
                 right = join.alias_or_name
                 keys: list[exp.Column] = []
+                right_keys: list[exp.Column] = []
                 for eq in join_equalities(join, null_safe=True):
                     sides = join_key_sides(join, eq)
                     if sides is not None:
                         keys.extend(null_propagating_columns(sides[0]))
+                        right_keys.extend(null_propagating_columns(sides[1]))
                 for predicate in conjuncts(where.this):
                     filtered = [
                         c
@@ -65,7 +69,11 @@ class LeftJoinRightFilter:
                         filtered, "filtered_right", outer_join_stop=False
                     )
                     snippet = "WHERE " + render(predicate, ctx.dialect)
-                    findings.append(
-                        make_finding(ctx, self.case, predicate, columns, snippet=snippet)
+                    finding = make_finding(ctx, self.case, predicate, columns, snippet=snippet)
+                    # The right key is not reported; coverage looks for a `relationships`
+                    # test from the left key to it (Phase 6).
+                    related = ctx.finding_columns(
+                        right_keys, "join_key_right", outer_join_stop=False
                     )
+                    findings.append(replace(finding, related=tuple(related)))
         return findings

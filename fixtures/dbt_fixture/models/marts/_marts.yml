@@ -1,0 +1,10 @@
+version: 2
+
+models:
+  - name: fct_orders
+    columns:
+      # Coverage (Phase 6): a test downstream of the finding. U01 and U15 read customer_id
+      # from int_orders_enriched; this test on fct_orders' output does not cover them.
+      - name: customer_id
+        data_tests:
+          - not_null

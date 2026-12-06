@@ -1,0 +1,10 @@
+version: 2
+
+models:
+  - name: int_customers_keyed
+    columns:
+      # Coverage (Phase 6): a custom generic test (macros/test_is_present.sql). It is not in
+      # the default `not_null_tests`, so U17 is missing until tripwire.yml lists it.
+      - name: customer_key
+        data_tests:
+          - is_present
