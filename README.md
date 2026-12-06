@@ -4,7 +4,7 @@ Tripwire is a Python CLI that scans a dbt project for "silent killers": SQL patt
 without errors but return wrong results. See `tripwire-implementation-plan.md` for the plan and
 `lista-cichych-zabojcow.md` for the full list of patterns.
 
-Status: Phase 4 (column lineage and upstream stop rules).
+Status: Phase 5 (exceptions and baseline).
 
 ## Development
 
@@ -64,6 +64,42 @@ back to a uniqueness test or constraint, then to the SQL shape (`GROUP BY`, `DIS
 `QUALIFY ROW_NUMBER() … = 1`, also through pass-through CTEs and models); such findings are
 marked "not profiled". `--no-profile` uses only the fallback. Joins with no "one" side are
 counted as `many_to_many` and not reported.
+
+### Exceptions and baseline
+
+Findings the team accepts go into `tripwire_exceptions.yml` at the root of the dbt project
+(`--exceptions` picks another file; the project directory is `--project-dir`, default the
+parent of the manifest's directory):
+
+```yaml
+exceptions:
+  - case: 21
+    model: fct_orders          # node name or unique_id
+    column: discount           # optional; without it the whole case in the model
+    fingerprint: 3f9a1c2e      # optional; ties the exception to one expression
+    reason: "discount defaults to 0 in stg_orders, NULL is impossible"   # required
+    owner: aga                 # optional
+    expires: 2027-06-30        # optional; valid through this day
+```
+
+The same entries can live in a model's yml under `meta: {tripwire: {exceptions: [...]}}`
+(there `model` defaults to that model). The most specific entry decides: fingerprint, then
+model + case + column, then model + case. Each finding gets a status: `open` (no exception;
+fails), `exception` (accepted), `exception_expired` (the entry is past `expires`; fails
+again). Entries that match no finding are listed as `exception_orphaned`. An entry without a
+`reason`, or with an unknown key, stops the scan with the file and line.
+
+The fingerprint is a short hash of the model, case, column names and the normalized SQL of the
+expression: reformatting keeps it, changing the expression changes it. `scan` shows it per
+finding.
+
+```sh
+uv run tripwire baseline --manifest target/manifest.json --catalog target/catalog.json
+```
+
+`baseline` adds every current `open` finding to the exceptions file with its fingerprint and
+reason `baseline YYYY-MM`, keeping existing entries and comments. After it, `scan` reports 0
+failing findings, and only new expressions fail.
 
 `--config` points to `tripwire.yml` (default: `./tripwire.yml` if present):
 

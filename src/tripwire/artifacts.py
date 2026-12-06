@@ -47,6 +47,8 @@ class Node:
     config: Mapping[str, Any] = field(default_factory=dict)
     original_file_path: str | None = None
     patch_path: str | None = None
+    meta: Mapping[str, Any] = field(default_factory=dict)
+    """`meta` merged with `config.meta` (config wins). Read for `meta.tripwire.exceptions`."""
 
     @property
     def has_sql(self) -> bool:
@@ -92,6 +94,7 @@ def _node_from_manifest(raw: Mapping[str, Any]) -> Node:
         config=raw.get("config") or {},
         original_file_path=raw.get("original_file_path"),
         patch_path=raw.get("patch_path"),
+        meta={**(raw.get("meta") or {}), **((raw.get("config") or {}).get("meta") or {})},
     )
 
 

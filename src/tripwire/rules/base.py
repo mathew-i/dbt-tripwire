@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 from collections import Counter
 from collections.abc import Iterable
 from dataclasses import dataclass, field
@@ -54,9 +55,29 @@ class Finding:
     """Case 2: the same for the right side."""
     profiled: bool = True
     """Case 2: False when a "one" side was decided by the fallback (tests, SQL shape)."""
+    status: str = field(default="open", compare=False)
+    """`open`, `exception` or `exception_expired` (see `tripwire.exceptions`)."""
+    exception_reason: str = field(default="", compare=False)
+    exception_source: str = field(default="", compare=False)
+    """Where the matching exception entry is written (`path:line`)."""
+
+    @property
+    def fingerprint(self) -> str:
+        return fingerprint(self.model, self.case, (c.column for c in self.columns), self.expression)
 
     def dedupe_key(self) -> tuple[str, int, str, tuple[FindingColumn, ...]]:
         return (self.model, self.case, self.expression, tuple(sorted(set(self.columns), key=_ck)))
+
+
+def fingerprint(model: str, case: int, columns: Iterable[str], expression: str) -> str:
+    """Short hash of a finding: model unique_id, case, column names, normalized expression.
+
+    `expression` is the finding's normalized SQL (`sqlutil.normalized_expression`, sqlglot
+    `normalize=True`, no comments), so the fingerprint survives reformatting (whitespace,
+    keyword and identifier case) and changes when the expression changes.
+    """
+    text = "|".join((model, str(case), ",".join(sorted(set(columns))), expression))
+    return hashlib.sha256(text.encode()).hexdigest()[:8]
 
 
 def _ck(c: FindingColumn) -> tuple[str, str, str]:
