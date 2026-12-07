@@ -105,6 +105,26 @@ def changed_sql_files(project_dir: Path) -> list[str]:
     return sorted(line.strip() for line in done.stdout.splitlines() if line.strip())
 
 
+def stale_files(project_dir: Path, files: Sequence[str], manifest: Path) -> list[str]:
+    """Of `files` (relative to the project), those modified after `manifest` was written.
+
+    The scan reads the compiled SQL in the manifest, so a change made after `dbt compile` is
+    not seen yet; a pre-commit hook warns about it.
+    """
+    try:
+        written = manifest.stat().st_mtime
+    except OSError:
+        return []
+    out = []
+    for file in files:
+        try:
+            if (project_dir / file).stat().st_mtime > written:
+                out.append(file)
+        except OSError:
+            continue
+    return out
+
+
 def changed_selectors(files: Sequence[str]) -> tuple[str, ...]:
     """`path:` selectors for changed files, e.g. `path:models/marts/fct_orders.sql`."""
     return tuple(f"path:{file}" for file in files)

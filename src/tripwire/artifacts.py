@@ -10,8 +10,10 @@ Tripwire reads artifacts only. This module builds:
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -31,8 +33,24 @@ RelationKey = tuple[str, str, str]
 SchemaDict = dict[str, dict[str, dict[str, dict[str, str]]]]
 
 
+# Manifest schema versions tripwire reads: v12 is written by dbt-core 1.8 and later.
+SUPPORTED_MANIFEST_VERSIONS: tuple[int, ...] = (12,)
+
+_MANIFEST_VERSION = re.compile(r"/manifest/v(\d+)\.json$")
+
+# Shown when manifest.json or catalog.json is missing or stale.
+FIX_MANIFEST = "run `dbt compile` in the dbt project"
+FIX_CATALOG = (
+    "build the tables (`dbt run --empty` is enough, `dbt build` also gives the case 2 profile"
+    " data), then run `dbt docs generate`"
+)
+
+# How many missing models an error or warning lists by name.
+_LIST_LIMIT = 10
+
+
 class ArtifactError(Exception):
-    """An artifact file is missing or cannot be read."""
+    """An artifact file is missing, cannot be read, or cannot be used."""
 
 
 @dataclass(frozen=True)
@@ -69,15 +87,17 @@ class Artifacts:
     tests: TestIndex = field(default_factory=TestIndex)
     dbt_version: str | None = None
     """`metadata.dbt_version` of the manifest, e.g. `1.10.4`."""
+    warnings: list[str] = field(default_factory=list)
+    """Problems that do not stop the scan, e.g. models missing from catalog.json."""
 
     def sql_nodes(self) -> list[Node]:
         """Models and snapshots, sorted by unique_id."""
         return sorted((n for n in self.nodes.values() if n.has_sql), key=lambda n: n.unique_id)
 
 
-def _read_json(path: Path) -> dict[str, Any]:
+def _read_json(path: Path, fix: str = "") -> dict[str, Any]:
     if not path.exists():
-        raise ArtifactError(f"{path} not found")
+        raise ArtifactError(f"{path} not found" + (f": {fix}" if fix else ""))
     try:
         with path.open() as f:
             data: dict[str, Any] = json.load(f)
@@ -180,13 +200,113 @@ def build_schema(catalog: Mapping[str, Any]) -> SchemaDict:
     return schema
 
 
+def manifest_schema_version(metadata: Mapping[str, Any]) -> int | None:
+    """The number in `metadata.dbt_schema_version`, e.g. 12 for `.../manifest/v12.json`."""
+    match = _MANIFEST_VERSION.search(str(metadata.get("dbt_schema_version") or ""))
+    return int(match.group(1)) if match else None
+
+
+def check_manifest_version(metadata: Mapping[str, Any], path: Path) -> None:
+    """Raise `ArtifactError` when the manifest schema is one tripwire cannot read.
+
+    A manifest without `dbt_schema_version` (hand-written, as in unit tests) is accepted.
+    """
+    raw = metadata.get("dbt_schema_version")
+    if raw is None:
+        return
+    version = manifest_schema_version(metadata)
+    if version is not None and version in SUPPORTED_MANIFEST_VERSIONS:
+        return
+    dbt = f" (dbt {metadata['dbt_version']})" if metadata.get("dbt_version") else ""
+    supported = ", ".join(f"v{v}" for v in SUPPORTED_MANIFEST_VERSIONS)
+    if version is None:
+        hint = "it is not a dbt manifest.json"
+    elif version > max(SUPPORTED_MANIFEST_VERSIONS):
+        hint = "upgrade dbt-tripwire, or compile with an older dbt-core"
+    else:
+        hint = "upgrade dbt-core to 1.8 or later and run `dbt compile` again"
+    raise ArtifactError(
+        f"{path}: manifest schema {raw}{dbt} is not supported; tripwire reads manifest"
+        f" {supported} (dbt-core 1.8 and later): {hint}"
+    )
+
+
+def _generated_at(data: Mapping[str, Any], path: Path) -> datetime:
+    """`metadata.generated_at` as an aware datetime; the file's mtime when it is missing."""
+    raw = (data.get("metadata") or {}).get("generated_at")
+    if isinstance(raw, str):
+        try:
+            value = datetime.fromisoformat(raw)
+        except ValueError:
+            pass
+        else:
+            return value if value.tzinfo else value.astimezone()
+    return datetime.fromtimestamp(path.stat().st_mtime).astimezone()
+
+
+def built_nodes(manifest: Mapping[str, Any]) -> list[str]:
+    """Models, seeds and snapshots that exist as tables or views, so catalog.json lists them.
+
+    Ephemeral models are inlined into their consumers and have no relation.
+    """
+    out = []
+    for unique_id, raw in (manifest.get("nodes") or {}).items():
+        if raw.get("resource_type") not in ("model", "seed", "snapshot"):
+            continue
+        config = raw.get("config") or {}
+        if config.get("materialized") == "ephemeral" or config.get("enabled") is False:
+            continue
+        out.append(unique_id)
+    return sorted(out)
+
+
+def check_catalog(
+    manifest: Mapping[str, Any],
+    catalog: Mapping[str, Any],
+    manifest_path: Path,
+    catalog_path: Path,
+) -> list[str]:
+    """Compare catalog.json with manifest.json; return warnings, raise when it is stale.
+
+    A catalog generated before the manifest is normal (`dbt docs generate`, then
+    `dbt compile`) as long as it lists every built model. When it is older and misses models,
+    it was generated for an older state of the project: `ArtifactError` with the commands to
+    fix it. A newer catalog that misses models means they were never built: a warning, the
+    models are not analyzable.
+    """
+    in_catalog = set(catalog.get("nodes") or {})
+    missing = [uid for uid in built_nodes(manifest) if uid not in in_catalog]
+    if not missing:
+        return []
+    names = ", ".join(uid.rsplit(".", 1)[-1] for uid in missing[:_LIST_LIMIT])
+    if len(missing) > _LIST_LIMIT:
+        names += f", … ({len(missing) - _LIST_LIMIT} more)"
+    catalog_time = _generated_at(catalog, catalog_path)
+    manifest_time = _generated_at(manifest, manifest_path)
+    if catalog_time < manifest_time:
+        raise ArtifactError(
+            f"{catalog_path} is older than {manifest_path} and misses {len(missing)} of its"
+            f" models ({names}): {FIX_CATALOG}"
+        )
+    return [
+        f"{len(missing)} models are not in {catalog_path} (never built?), so they are not"
+        f" analyzable: {names}. To include them: {FIX_CATALOG}"
+    ]
+
+
 def load_artifacts(
     manifest_path: Path, catalog_path: Path, dialect: str | None = None
 ) -> Artifacts:
-    """Load manifest and catalog. `dialect` defaults to the manifest adapter type."""
-    manifest = _read_json(manifest_path)
-    catalog = _read_json(catalog_path)
+    """Load manifest and catalog. `dialect` defaults to the manifest adapter type.
+
+    Raises `ArtifactError` when a file is missing, the manifest schema is not supported or the
+    catalog is older than the manifest and misses models.
+    """
+    manifest = _read_json(manifest_path, FIX_MANIFEST)
     metadata = manifest.get("metadata") or {}
+    check_manifest_version(metadata, manifest_path)
+    catalog = _read_json(catalog_path, FIX_CATALOG)
+    warnings = check_catalog(manifest, catalog, manifest_path, catalog_path)
     adapter_type = metadata.get("adapter_type")
     dialect = dialect or adapter_type
     if not dialect:
@@ -212,4 +332,5 @@ def load_artifacts(
         dbt_schema_version=metadata.get("dbt_schema_version"),
         tests=build_test_index(manifest, dialect),
         dbt_version=metadata.get("dbt_version"),
+        warnings=warnings,
     )

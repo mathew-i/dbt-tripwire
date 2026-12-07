@@ -17,9 +17,10 @@ from sqlglot.schema import MappingSchema
 
 from tripwire.artifacts import RelationLookup
 from tripwire.cardinality import Cardinality
+from tripwire.config import Semantics
 from tripwire.lineage import Lineage
 from tripwire.parsing import ParsedModel
-from tripwire.rules.base import Finding, FindingColumn, ModelContext, Rule, Semantics
+from tripwire.rules.base import Finding, FindingColumn, ModelContext, Rule
 from tripwire.rules.c01_join_null import JoinNullKey
 from tripwire.rules.c02_fanout import JoinFanout
 from tripwire.rules.c05_left_join_filter import LeftJoinRightFilter

@@ -13,7 +13,16 @@ import typer
 from tripwire import __version__
 from tripwire.artifacts import ArtifactError, Artifacts, load_artifacts
 from tripwire.cardinality import Cardinality
-from tripwire.config import ConfigError, TripwireConfig, load_config, parse_statuses
+from tripwire.config import (
+    DEFAULT_SEMANTICS,
+    SEMANTICS,
+    ConfigError,
+    Semantics,
+    TripwireConfig,
+    load_config,
+    parse_semantics,
+    parse_statuses,
+)
 from tripwire.coverage import Coverage
 from tripwire.exceptions import (
     DEFAULT_EXCEPTIONS_FILE,
@@ -25,6 +34,7 @@ from tripwire.exceptions import (
     load_exceptions,
     write_baseline,
 )
+from tripwire.init import InitError, init_project
 from tripwire.lineage import Lineage, Origin
 from tripwire.parsing import make_schema, parse_artifacts
 from tripwire.profile import Profiler, ProfileUnavailable, open_backend
@@ -51,6 +61,7 @@ from tripwire.selection import (
     make_scope,
     select_models,
     split_selectors,
+    stale_files,
 )
 from tripwire.suggest import Suggester, render_suggestions
 
@@ -77,9 +88,22 @@ DialectOpt = Annotated[
         "--dialect", help="SQL dialect (duckdb, snowflake). Defaults to the manifest adapter type."
     ),
 ]
+SemanticsOpt = Annotated[
+    str | None,
+    typer.Option(
+        "--semantics",
+        help=f"Whose NULL rules apply where DuckDB and Snowflake differ ({', '.join(SEMANTICS)});"
+        f" case 44 reports CONCAT only under snowflake. Default: `semantics` in tripwire.yml,"
+        f" else {DEFAULT_SEMANTICS}.",
+    ),
+]
 ConfigOpt = Annotated[
     Path | None,
-    typer.Option("--config", help="Path to tripwire.yml. Default: ./tripwire.yml if present."),
+    typer.Option(
+        "--config",
+        help="Path to tripwire.yml. Default: tripwire.yml in the working directory, else in the"
+        " project directory, if present.",
+    ),
 ]
 ExceptionsOpt = Annotated[
     Path | None,
@@ -199,6 +223,7 @@ class ScanResult:
     runtime: float = 0.0
     counts: dict[str, int] = field(default_factory=dict)
     scope: Scope = field(default_factory=Scope)
+    semantics: Semantics = DEFAULT_SEMANTICS
     nothing_to_scan: bool = False
     """A `--select` scan whose selection holds no model of the manifest."""
 
@@ -221,19 +246,24 @@ def _run(
     profile_db: Path | None,
     selection: SelectionArgs | None = None,
     log: Log = typer.echo,
+    semantics: str | None = None,
 ) -> ScanResult:
     """Parse, detect, trace, check coverage and apply exceptions; log the summary lines."""
     started = time.perf_counter()
     project = project_dir or manifest.resolve().parent.parent
     exceptions_path = exceptions or project / DEFAULT_EXCEPTIONS_FILE
     try:
-        settings = load_config(config)
+        settings = load_config(config, project)
+        chosen = parse_semantics(semantics) if semantics else settings.semantics
         artifacts = load_artifacts(manifest, catalog, dialect or settings.dialect)
         exception_set = load_exceptions(exceptions_path, artifacts.nodes)
-    except (ArtifactError, ConfigError, ExceptionsError) as e:
-        raise _fail(str(e)) from e
+    except (ArtifactError, ConfigError, ExceptionsError, ValueError) as e:
+        raise _fail(f"--semantics: {e}" if isinstance(e, ValueError) else str(e)) from e
+    case_semantics: Semantics = chosen or DEFAULT_SEMANTICS
+    for warning in artifacts.warnings:
+        log(f"warning: {warning}")
 
-    scope = _scope(selection, artifacts, project, profiles_dir, target, log)
+    scope = _scope(selection, artifacts, project, profiles_dir, target, log, manifest)
     if scope.selected is not None and not scope.selected:
         log("Nothing to scan: the selection holds no model")
         return ScanResult(
@@ -245,11 +275,14 @@ def _run(
             time.perf_counter() - started,
             {"parsed": 0},
             scope,
+            case_semantics,
             nothing_to_scan=True,
         )
 
     result = parse_artifacts(artifacts)
     log(f"Dialect: {artifacts.dialect}")
+    source = "--semantics" if semantics else "tripwire.yml" if chosen else "default"
+    log(f"Semantics: {case_semantics} ({source})")
     log(f"Parsed: {len(result.parsed)}")
     log(f"Not analyzable: {len(result.not_analyzable)}")
     for item in result.not_analyzable:
@@ -296,6 +329,7 @@ def _run(
             artifacts.relations,
             make_schema(artifacts.schema, artifacts.dialect),
             artifacts.dialect,
+            semantics=case_semantics,
             rules=rules,
             cardinality=cardinality,
             lineage=lineage,
@@ -350,6 +384,7 @@ def _run(
         time.perf_counter() - started,
         counts,
         scope,
+        case_semantics,
     )
 
 
@@ -360,6 +395,7 @@ def _scope(
     profiles_dir: Path | None,
     target: str | None,
     log: Log,
+    manifest: Path | None = None,
 ) -> Scope:
     """Resolve `--select` & co. with `dbt ls`; the whole project when none is given."""
     if selection is None or not selection.active:
@@ -373,6 +409,12 @@ def _scope(
             log(f"Changed: {len(files)} staged .sql files")
             for file in files:
                 log(f"  {file}")
+            if manifest is not None:
+                for file in stale_files(project, files, manifest):
+                    log(
+                        f"  warning: {file} changed after {manifest} was written; run"
+                        " `dbt compile` so the scan sees the change"
+                    )
             if not files:
                 return make_scope(selection, set(), artifacts.nodes)
             select = changed_selectors(files)
@@ -423,6 +465,7 @@ def scan(
     manifest: ManifestOpt = DEFAULT_MANIFEST,
     catalog: CatalogOpt = DEFAULT_CATALOG,
     dialect: DialectOpt = None,
+    semantics: SemanticsOpt = None,
     config: ConfigOpt = None,
     exceptions: ExceptionsOpt = None,
     no_profile: NoProfileOpt = False,
@@ -459,6 +502,7 @@ def scan(
         target,
         profile_db,
         _selection(select, exclude, selector, state, changed_only),
+        semantics=semantics,
     )
     findings = result.findings
     fail_statuses = fail_statuses if fail_statuses is not None else result.settings.fail_on
@@ -488,6 +532,7 @@ def scan(
         meta = ReportMeta(
             tripwire_version=__version__,
             dialect=result.artifacts.dialect,
+            semantics=result.semantics,
             dbt_version=result.artifacts.dbt_version,
             fail_on=fail_statuses,
             runtime_seconds=round(result.runtime, 3),
@@ -548,6 +593,7 @@ def baseline(
     manifest: ManifestOpt = DEFAULT_MANIFEST,
     catalog: CatalogOpt = DEFAULT_CATALOG,
     dialect: DialectOpt = None,
+    semantics: SemanticsOpt = None,
     config: ConfigOpt = None,
     exceptions: ExceptionsOpt = None,
     no_profile: NoProfileOpt = False,
@@ -578,6 +624,7 @@ def baseline(
         target,
         profile_db,
         _selection(select, exclude, selector, state),
+        semantics=semantics,
     )
     if result.nothing_to_scan:
         typer.echo(f"Baseline: nothing added to {result.exceptions_path}")
@@ -595,6 +642,7 @@ def suggest(
     manifest: ManifestOpt = DEFAULT_MANIFEST,
     catalog: CatalogOpt = DEFAULT_CATALOG,
     dialect: DialectOpt = None,
+    semantics: SemanticsOpt = None,
     config: ConfigOpt = None,
     exceptions: ExceptionsOpt = None,
     no_profile: NoProfileOpt = False,
@@ -627,6 +675,7 @@ def suggest(
         profile_db,
         _selection(select, exclude, selector, state),
         log=lambda line: typer.echo(line, err=True),
+        semantics=semantics,
     )
     nodes = result.artifacts.nodes
     suggestions = Suggester(nodes, result.settings).build(result.findings)
@@ -646,6 +695,77 @@ def suggest(
         " no test can cover",
         err=True,
     )
+
+
+@app.command()
+def init(
+    project_dir: Annotated[
+        Path, typer.Option("--project-dir", help="dbt project root (with dbt_project.yml).")
+    ] = Path("."),
+    manifest: Annotated[
+        Path | None,
+        typer.Option(
+            "--manifest", help="manifest.json to detect the adapter from. Default: target-path."
+        ),
+    ] = None,
+    dialect: DialectOpt = None,
+    semantics: SemanticsOpt = None,
+    profiles_dir: ProfilesDirOpt = None,
+    ci: Annotated[
+        str | None,
+        typer.Option(
+            "--ci",
+            help="Also write a CI workflow: `github` writes .github/workflows/tripwire.yml in"
+            " the repository root, for the detected project kind.",
+        ),
+    ] = None,
+    force: Annotated[
+        bool,
+        typer.Option(
+            "--force",
+            help="Overwrite tripwire.yml (and the workflow). The exceptions file is never"
+            " replaced.",
+        ),
+    ] = False,
+) -> None:
+    """Set up tripwire in a dbt project: write tripwire.yml with the detected dialect and
+    semantics, and an empty tripwire_exceptions.yml.
+
+    Reads dbt_project.yml, the latest manifest.json (run `dbt compile` first) and the
+    project's dbt profile. No other file of the project changes.
+    """
+    if ci is not None and ci != "github":
+        raise _fail(f"--ci must be github, not {ci!r}")
+    try:
+        chosen = parse_semantics(semantics) if semantics else None
+        result = init_project(
+            project_dir,
+            manifest=manifest,
+            dialect=dialect,
+            semantics=chosen,
+            profiles_dir=profiles_dir,
+            ci="github" if ci else None,
+            force=force,
+        )
+    except (InitError, ValueError) as e:
+        raise _fail(str(e)) from e
+    detection = result.detection
+    typer.echo(f"Project: {detection.kind}")
+    typer.echo(f"Dialect: {detection.dialect}")
+    typer.echo(f"Semantics: {detection.semantics}")
+    for path in result.written:
+        typer.echo(f"Wrote: {path}")
+    for path in result.kept:
+        typer.echo(f"Kept: {path} (exists; --force overwrites tripwire.yml)")
+    for note in result.notes:
+        typer.echo(f"note: {note}")
+    typer.echo("")
+    typer.echo("Next:")
+    typer.echo("  dbt run --empty        # or dbt build: tables for catalog.json (and data)")
+    typer.echo("  dbt docs generate      # catalog.json")
+    typer.echo("  dbt compile            # manifest.json with the compiled SQL")
+    typer.echo("  tripwire scan")
+    typer.echo("  tripwire baseline      # optional: accept today's findings, fail only on new")
 
 
 SNIPPET_WIDTH = 70

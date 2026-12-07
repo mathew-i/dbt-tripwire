@@ -1,0 +1,21 @@
+# pre-commit hooks for dbt projects that use tripwire. Both scan only the models whose .sql
+# files are staged (`tripwire scan --changed-only`, i.e. `--select path:<file>` per file).
+# `language: system`: tripwire and dbt come from the environment pre-commit runs in (the dbt
+# project's virtualenv). In a dbt project below the repository root, add
+# `args: [--project-dir, <dir>, --manifest, <dir>/target/manifest.json, --catalog, <dir>/target/catalog.json]`.
+
+# Scans the compiled SQL in target/manifest.json as it is; warns when a staged file is newer.
+- id: tripwire
+  name: tripwire (changed models)
+  entry: tripwire scan --changed-only
+  language: system
+  pass_filenames: false
+  files: \.sql$
+
+# Runs `dbt compile` first, so the scan sees the staged change. Slower; needs a dbt connection.
+- id: tripwire-compile
+  name: tripwire (compile, changed models)
+  entry: sh -c 'dbt compile --quiet && tripwire scan --changed-only "$@"' --
+  language: system
+  pass_filenames: false
+  files: \.sql$

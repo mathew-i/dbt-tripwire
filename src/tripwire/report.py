@@ -175,6 +175,8 @@ class ReportMeta:
 
     tripwire_version: str = ""
     dialect: str = ""
+    semantics: str = ""
+    """`duckdb` or `snowflake`: whose NULL rules case 44 applied."""
     dbt_version: str | None = None
     fail_on: Sequence[str] = ()
     runtime_seconds: float | None = None
@@ -277,6 +279,7 @@ def report_json(
     return {
         "tripwire_version": meta.tripwire_version,
         "dialect": meta.dialect,
+        "semantics": meta.semantics or None,
         "dbt_version": meta.dbt_version,
         "runtime_seconds": meta.runtime_seconds,
         "counts": dict(meta.counts),

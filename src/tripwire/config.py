@@ -8,6 +8,7 @@ and the statuses that fail a scan.
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Literal
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
@@ -73,6 +74,15 @@ STATUSES: tuple[str, ...] = (
 DEFAULT_FAIL_ON: tuple[str, ...] = ("missing", "partially_covered", "exception_expired")
 
 
+Semantics = Literal["duckdb", "snowflake"]
+SEMANTICS: tuple[Semantics, ...] = ("duckdb", "snowflake")
+
+# Case 44 without `semantics` in tripwire.yml or `--semantics`: Snowflake's, where CONCAT
+# returns NULL on a NULL argument. It reports more (CONCAT too, with a dialect note), so a
+# project that also runs on Snowflake misses nothing.
+DEFAULT_SEMANTICS: Semantics = "snowflake"
+
+
 class ConfigError(Exception):
     """tripwire.yml cannot be read or is invalid."""
 
@@ -83,6 +93,12 @@ class TripwireConfig(BaseModel):
     dialect: str | None = None
     """SQL dialect (`duckdb`, `snowflake`). `--dialect` wins; without either, the manifest's
     adapter type."""
+
+    semantics: Semantics | None = None
+    """Whose NULL rules apply where DuckDB and Snowflake differ (case 44: DuckDB's CONCAT
+    skips NULL, Snowflake's returns NULL). `--semantics` wins; without either,
+    `DEFAULT_SEMANTICS`. A project on DuckDB in dev and Snowflake in production uses
+    `snowflake`."""
 
     enabled_cases: list[int] = Field(default_factory=lambda: list(ALL_CASES))
     """Cases to detect; the others are not run."""
@@ -141,13 +157,32 @@ def parse_statuses(values: list[str] | str) -> list[str]:
     return list(dict.fromkeys(out))
 
 
-def load_config(path: Path | None) -> TripwireConfig:
-    """Load `path`; with no path, load `tripwire.yml` from the working directory if present."""
+def parse_semantics(value: str) -> Semantics:
+    """`--semantics` value; raises ValueError on an unknown one."""
+    lowered = value.strip().lower()
+    for item in SEMANTICS:
+        if item == lowered:
+            return item
+    raise ValueError(f"unknown semantics {value!r}; known: {', '.join(SEMANTICS)}")
+
+
+def find_config(project_dir: Path | None = None) -> Path | None:
+    """`tripwire.yml` in the working directory, else in `project_dir`; None when neither has
+    one."""
+    candidates = [Path(DEFAULT_CONFIG_FILE)]
+    if project_dir is not None:
+        candidates.append(project_dir / DEFAULT_CONFIG_FILE)
+    return next((c for c in candidates if c.exists()), None)
+
+
+def load_config(path: Path | None, project_dir: Path | None = None) -> TripwireConfig:
+    """Load `path`; with no path, `tripwire.yml` from the working directory or the project
+    directory if present, else the defaults."""
     if path is None:
-        default = Path(DEFAULT_CONFIG_FILE)
-        if not default.exists():
+        found = find_config(project_dir)
+        if found is None:
             return TripwireConfig()
-        path = default
+        path = found
     if not path.exists():
         raise ConfigError(f"{path} not found")
     try:

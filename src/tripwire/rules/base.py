@@ -6,21 +6,20 @@ import hashlib
 from collections import Counter
 from collections.abc import Iterable
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Literal, Protocol
+from typing import TYPE_CHECKING, Protocol
 
 from sqlglot import exp
 from sqlglot.optimizer.scope import Scope, traverse_scope
 
 from tripwire.artifacts import RelationLookup, table_key
 from tripwire.cardinality import Cardinality
+from tripwire.config import Semantics
 from tripwire.lineage import Lineage, Origin, TraceMode
 from tripwire.parsing import ParsedModel
 from tripwire.sqlutil import leaf_scopes, unwrap_null_preserving
 
 if TYPE_CHECKING:
     from tripwire.coverage import ColumnCoverage, TestHit
-
-Semantics = Literal["duckdb", "snowflake"]
 
 
 @dataclass(frozen=True)

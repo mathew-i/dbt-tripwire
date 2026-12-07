@@ -4,26 +4,109 @@ Tripwire is a Python CLI that scans a dbt project for "silent killers": SQL patt
 without errors but return wrong results. See `tripwire-implementation-plan.md` for the plan and
 `lista-cichych-zabojcow.md` for the full list of patterns.
 
-Status: Phase 7 (reporting, `suggest` and CI).
+Status: Phase 8 (installation in existing dbt projects).
 
 ## Quick start
 
-Run from the root of a dbt project, in the environment where dbt is installed:
+Tripwire is a Python CLI next to dbt, not a dbt package: install it in the environment where
+dbt runs. It reads dbt artifacts with manifest schema v12 (dbt-core 1.8 and later; checked on
+1.10 and 1.12) and leaves the project's models alone; `tripwire init` writes two files,
+`tripwire.yml` and `tripwire_exceptions.yml`, and deleting them removes tripwire again.
 
 ```sh
-dbt deps
-dbt build                      # or `dbt run --empty`; data is needed only for the case 2 profile
-dbt docs generate              # catalog.json: the column names tripwire resolves SQL with
-dbt compile                    # manifest.json with the compiled SQL of every model
+uv add --dev "dbt-tripwire @ git+https://<git host>/<org>/dbt-tripwire"   # or pip install …
+```
 
+Then, from the dbt project root, pick the column for your project:
+
+| Step | DuckDB project | Snowflake project | DuckDB dev + Snowflake prod |
+| --- | --- | --- | --- |
+| Artifacts | `dbt deps`, `dbt build` (or `dbt run --empty`), `dbt docs generate`, `dbt compile` | the same, against a dev or CI schema: `dbt run --empty --target <ci>` creates the tables without data | as for DuckDB, on the DuckDB target |
+| Set up | `tripwire init` | `tripwire init` | `tripwire init` |
+| `tripwire.yml` | `dialect: duckdb`, `semantics: duckdb` | `dialect: snowflake`, `semantics: snowflake` | no `dialect` (each manifest's adapter decides), `semantics: snowflake` |
+| Scan | `tripwire scan` | `tripwire scan --target <ci> --no-profile` (the profile needs rows and costs credits) | `tripwire scan` in PRs; the Snowflake manifest on a schedule |
+| CI | `tripwire init --ci github` | `tripwire init --ci github` | `tripwire init --ci github` |
+
+```sh
+tripwire init                                  # detect dialect and semantics, write the two files
 tripwire scan                                  # findings table, summary, exit code 0/1/2
 tripwire scan --out tripwire.csv --out tripwire.json
 tripwire suggest                               # yml snippets with the tests that are missing
 tripwire baseline                              # accept every current failing finding
 ```
 
-Defaults: `target/manifest.json`, `target/catalog.json`, `./tripwire.yml` and
-`tripwire_exceptions.yml` in the project directory.
+Defaults: `target/manifest.json`, `target/catalog.json`, `tripwire.yml` (working directory,
+then project directory) and `tripwire_exceptions.yml` in the project directory.
+
+### `tripwire init`
+
+`init` reads `dbt_project.yml`, the latest `manifest.json` (its `target-path`; run
+`dbt compile` first, or pass `--dialect`) and the project's profile in `profiles.yml`. The
+dialect is the manifest's `metadata.adapter_type`. The project is *dual* when the profile has
+both a DuckDB and a Snowflake target; then `tripwire.yml` leaves `dialect` out, so a DuckDB
+manifest is read as DuckDB and a Snowflake manifest as Snowflake, and sets
+`semantics: snowflake`. `--dialect` and `--semantics` override the detection. An existing
+`tripwire.yml` is kept unless `--force`; the exceptions file is never replaced.
+
+`semantics` decides where DuckDB and Snowflake treat NULL differently: case 44 reports `CONCAT`
+(and `CONCAT_WS`) only under `snowflake`, since DuckDB's `CONCAT` skips NULL arguments; `||`
+is reported under both. Without `semantics` in `tripwire.yml` or `--semantics`, tripwire uses
+`snowflake`, which reports more. The scan logs it as `Semantics: … (source)`, and the JSON
+report has it in `semantics`.
+
+### Artifact checks
+
+`scan`, `baseline` and `suggest` stop with exit code 2 and the command to run when:
+
+- `manifest.json` is missing (`dbt compile`) or has a manifest schema other than v12 (dbt
+  older than 1.8: upgrade dbt; newer: upgrade tripwire);
+- `catalog.json` is missing, or is older than `manifest.json` and misses some of its models
+  (it was generated for an older state of the project): build the tables (`dbt run --empty`
+  is enough) and run `dbt docs generate`.
+
+A catalog older than the manifest that lists every model is fine (the usual order is
+`dbt docs generate`, then `dbt compile`). Models missing from a newer catalog were never
+built: a warning, and they are listed as not analyzable.
+
+### CI templates
+
+`tripwire init --ci github` writes `.github/workflows/tripwire.yml` in the repository root
+(with `working-directory` set when the dbt project is in a subdirectory). It installs with
+`uv sync --locked` when the repository has `uv.lock`, else `pip install -r requirements.txt`
+(which must list dbt-core, the adapter and dbt-tripwire). Each job runs `dbt deps`, builds the
+tables without data (`dbt run --empty`), `dbt docs generate --no-compile`,
+`dbt compile --full-refresh` (so `is_incremental()` is false in the compiled SQL) and
+`tripwire scan`, and uploads the CSV and JSON reports.
+
+| Project | Jobs | Database |
+| --- | --- | --- |
+| DuckDB | `tripwire` on every PR | an empty DuckDB file; seeds are loaded. The project's `profiles.yml` if it is in the repository, else a generated one. No credentials |
+| Snowflake | `tripwire` on every PR | a dedicated CI schema; a generated profile with key-pair auth from the secrets `SNOWFLAKE_ACCOUNT`, `SNOWFLAKE_USER`, `SNOWFLAKE_PRIVATE_KEY`, `SNOWFLAKE_ROLE`, `SNOWFLAKE_WAREHOUSE`, `SNOWFLAKE_DATABASE`, `SNOWFLAKE_SCHEMA`; runs one at a time; `--no-profile` |
+| Dual | `tripwire-duckdb` on PRs, `tripwire-snowflake` weekly (and on manual dispatch) | DuckDB as above in PRs; Snowflake as above on schedule |
+
+Sources must exist in the CI database (`dbt run --empty` reads them with zero rows). The
+templates fail on every failing finding that is not in `tripwire_exceptions.yml`: run
+`tripwire baseline` once and commit the file, so CI fails only on new findings.
+
+### Pre-commit hook
+
+The repository ships `.pre-commit-hooks.yaml` with two hooks that scan only the models whose
+`.sql` files are staged (`tripwire scan --changed-only`):
+
+```yaml
+repos:
+  - repo: https://<git host>/<org>/dbt-tripwire
+    rev: <tag or commit>
+    hooks:
+      - id: tripwire            # scans target/manifest.json as it is
+      # - id: tripwire-compile  # runs `dbt compile` first, so the scan sees the change
+```
+
+Both use `language: system`: tripwire and dbt come from the project's environment. The scan
+reads compiled SQL, so `tripwire` warns when a staged file is newer than `manifest.json`;
+`tripwire-compile` compiles first. For a dbt project below the repository root, add
+`args: [--project-dir, <dir>, --manifest, <dir>/target/manifest.json, --catalog,
+<dir>/target/catalog.json]`.
 
 ## Statuses
 
@@ -266,10 +349,12 @@ source still covers it. Only `finding_id` differs, as it numbers the report's ro
 
 ### Configuration
 
-`--config` points to `tripwire.yml` (default: `./tripwire.yml` if present):
+`--config` points to `tripwire.yml` (default: `tripwire.yml` in the working directory, else in
+the project directory, if present):
 
 ```yaml
 dialect: duckdb                      # default: the manifest's adapter type; --dialect wins
+semantics: duckdb                    # case 44 NULL rules: duckdb or snowflake (default); --semantics wins
 enabled_cases: [1, 2, 5, 13, 17, 21, 22, 44, 58]
 fail_on: [missing, partially_covered, exception_expired]   # --fail-on wins
 almost_unique_max_dup_ratio: 0.01    # data profile: max duplicated keys / distinct keys for "one"

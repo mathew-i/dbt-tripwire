@@ -1,0 +1,84 @@
+# tripwire: SQL patterns in the dbt project that run without errors but return wrong results.
+# Written by `tripwire init --ci github` for a project on DuckDB in development and Snowflake in
+# production. Every PR is scanned on DuckDB (no credentials); tripwire.yml has
+# `semantics: snowflake`, so NULL rules that differ (CONCAT) follow Snowflake. A scheduled job
+# scans the Snowflake manifest. Both fail on findings that are not accepted in @@EXCEPTIONS@@.
+#
+# Repository secrets for the scheduled job (key-pair auth): SNOWFLAKE_ACCOUNT, SNOWFLAKE_USER,
+# SNOWFLAKE_PRIVATE_KEY (PEM text), SNOWFLAKE_ROLE (read/write on the CI schema),
+# SNOWFLAKE_WAREHOUSE (a small one), SNOWFLAKE_DATABASE, SNOWFLAKE_SCHEMA (the CI schema).
+name: tripwire
+
+on:
+  pull_request:
+  workflow_dispatch:
+  schedule:
+    - cron: "0 5 * * 1"   # Mondays 05:00 UTC
+
+jobs:
+  tripwire-duckdb:
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: @@WORKDIR@@
+    steps:
+      - uses: actions/checkout@v7
+@@SETUP@@
+@@PROFILE_STEP@@
+      # `docs generate` writes catalog.json (the column names), `compile --full-refresh` the
+      # compiled SQL; --full-refresh keeps `is_incremental()` false in the compiled SQL.
+      - name: dbt artifacts
+        run: |
+          @@RUN@@dbt deps
+          @@RUN@@dbt seed@@TARGET@@
+          @@RUN@@dbt run --empty@@TARGET@@
+          @@RUN@@dbt docs generate --no-compile@@TARGET@@
+          @@RUN@@dbt compile --full-refresh@@TARGET@@
+
+      - name: tripwire scan
+        run: @@RUN@@tripwire scan@@TARGET@@ --out reports/tripwire.csv --out reports/tripwire.json
+
+      - name: Upload report
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: tripwire-report-duckdb
+          path: @@WORKDIR@@/reports/
+          if-no-files-found: ignore
+
+  # The Snowflake manifest: tables created without data in the CI schema, profile off.
+  tripwire-snowflake:
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    concurrency:
+      group: tripwire-snowflake-ci-schema
+      cancel-in-progress: false
+    defaults:
+      run:
+        working-directory: @@WORKDIR@@
+    env:
+@@SNOWFLAKE_ENV@@
+    steps:
+      - uses: actions/checkout@v7
+@@SETUP@@
+@@SNOWFLAKE_PROFILE_STEP@@
+      - name: dbt artifacts
+        run: |
+          @@RUN@@dbt deps
+          @@RUN@@dbt run --empty --target tripwire_ci
+          @@RUN@@dbt docs generate --no-compile --target tripwire_ci
+          @@RUN@@dbt compile --full-refresh --target tripwire_ci
+
+      - name: tripwire scan
+        run: >-
+          @@RUN@@tripwire scan --target tripwire_ci --no-profile
+          --out reports/tripwire.csv --out reports/tripwire.json
+
+      - name: Upload report
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: tripwire-report-snowflake
+          path: @@WORKDIR@@/reports/
+          if-no-files-found: ignore

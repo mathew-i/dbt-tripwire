@@ -1,0 +1,40 @@
+# tripwire: SQL patterns in the dbt project that run without errors but return wrong results.
+# Written by `tripwire init --ci github` for a DuckDB project. dbt builds the tables on an empty
+# DuckDB file (`dbt run --empty`, seeds loaded), so the job needs no credentials. The scan fails
+# on findings that are not accepted in @@EXCEPTIONS@@ (`tripwire baseline`).
+name: tripwire
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  tripwire:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: @@WORKDIR@@
+    steps:
+      - uses: actions/checkout@v7
+@@SETUP@@
+@@PROFILE_STEP@@
+      # `docs generate` writes catalog.json (the column names), `compile --full-refresh` the
+      # compiled SQL; --full-refresh keeps `is_incremental()` false in the compiled SQL.
+      - name: dbt artifacts
+        run: |
+          @@RUN@@dbt deps
+          @@RUN@@dbt seed@@TARGET@@
+          @@RUN@@dbt run --empty@@TARGET@@
+          @@RUN@@dbt docs generate --no-compile@@TARGET@@
+          @@RUN@@dbt compile --full-refresh@@TARGET@@
+
+      - name: tripwire scan
+        run: @@RUN@@tripwire scan@@TARGET@@ --out reports/tripwire.csv --out reports/tripwire.json
+
+      - name: Upload report
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: tripwire-report
+          path: @@WORKDIR@@/reports/
+          if-no-files-found: ignore
